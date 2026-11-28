@@ -240,7 +240,8 @@ async function finalize(orderId, actorUserId, actorRole) {
   throw error(409, 'Payment has not been confirmed. Do not pay again.');
 }
 
-async function createOrder(userId, id, options) {
+async function createOrder(userId, id, options = {}) {
+  if (typeof id !== 'string' || !id) throw error(400, 'Checkout reference required.');
   const sub = await prepareOrder(userId, id, options);
   const payment = await ensureOrder(sub);
   const order = await provider.get(payment.paypalOrderId);

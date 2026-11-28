@@ -1,0 +1,147 @@
+const { randomUUID } = require('node:crypto');
+
+jest.mock('../../src/config/paypal', () => ({
+  getPayPalMode: () => 'sandbox',
+  getWebsiteBaseUrl: () => 'https://example.test',
+  isPayPalConfigured: () => true
+}));
+jest.mock('../../src/services/paypalOrders.service', () => ({
+  create: jest.fn(), get: jest.fn(), capture: jest.fn()
+}));
+
+const enabled = process.env.RUN_CHECKOUT_DB_TESTS === '1';
+if (enabled) {
+  const url = new URL(process.env.DATABASE_URL);
+  if (!['localhost','127.0.0.1'].includes(url.hostname) || url.pathname !== '/checkout_test')
+    throw new Error('Checkout DB tests require a disposable local checkout_test database.');
+}
+const suite = enabled ? describe : describe.skip;
+const prisma = require('../../src/config/database');
+const engine = require('../../src/services/checkoutEngine.service');
+const provider = require('../../src/services/paypalOrders.service');
+
+suite('checkout engine with PostgreSQL and simulated PayPal', () => {
+  let users = [], plans = [], coupons = [], orders;
+  beforeEach(() => {
+    users = []; plans = []; coupons = []; orders = new Map();
+    provider.create.mockReset().mockImplementation(async (body, key) => {
+      const prior = [...orders.values()].find(o => o.key === key);
+      if (prior) return structuredClone(prior);
+      const id = 'order-' + randomUUID();
+      const order = { id, key, intent: 'CAPTURE', status: 'CREATED', purchase_units: structuredClone(body.purchase_units),
+        links: [{ rel:'approve', href:'https://www.sandbox.paypal.com/checkoutnow?token=' + id }] };
+      orders.set(id, order);
+      return structuredClone(order);
+    });
+    provider.get.mockReset().mockImplementation(async id => {
+      if (!orders.has(id)) throw new Error('Unknown order');
+      return structuredClone(orders.get(id));
+    });
+    provider.capture.mockReset().mockImplementation(async id => {
+      const order = orders.get(id);
+      if (order.status !== 'APPROVED') throw new Error('Order not approved');
+      order.status = 'COMPLETED';
+      order.purchase_units[0].payments = { captures:[{ id:'capture-' + id, status:'COMPLETED', amount:order.purchase_units[0].amount }] };
+      return structuredClone(order);
+    });
+  });
+  afterEach(async () => {
+    await prisma.payment.deleteMany({ where:{ userId:{ in:users } } });
+    await prisma.userSubscription.deleteMany({ where:{ userId:{ in:users } } });
+    await prisma.coupon.deleteMany({ where:{ id:{ in:coupons } } });
+    await prisma.subscriptionPlan.deleteMany({ where:{ id:{ in:plans } } });
+    await prisma.user.deleteMany({ where:{ id:{ in:users } } });
+  });
+  afterAll(async () => { await prisma.$disconnect(); });
+
+  async function user() {
+    const id = randomUUID();
+    const u = await prisma.user.create({ data:{ clerkId:'ci-' + id, email:id+'@example.test', firstName:'Test', lastName:'Checkout', role:'END_USER', isActive:true } });
+    users.push(u.id); return u;
+  }
+  async function plan(price=100) {
+    const p = await prisma.subscriptionPlan.create({ data:{ name:'CI '+randomUUID(), price, duration:'Monthly', status:'Active' } });
+    plans.push(p.id); return p;
+  }
+  async function coupon(planId) {
+    const c = await prisma.coupon.create({ data:{ code:'CI-'+randomUUID(), discountType:'PERCENT', discountValue:10, maxUses:1, planId } });
+    coupons.push(c.id); return c;
+  }
+  async function checkout() {
+    const u=await user(), p=await plan();
+    const sub=await engine.startCheckout(u.id,{ planId:p.id, expectedAmountMinor:10000 });
+    const order=await engine.createOrder(u.id,sub.id,{});
+    return {u,p,sub,order};
+  }
+
+  test('parallel checkout reuses a single pending subscription', async () => {
+    const u=await user(), p=await plan();
+    const results=await Promise.all([1,2].map(()=>engine.startCheckout(u.id,{planId:p.id,expectedAmountMinor:10000})));
+    expect(results[0].id).toBe(results[1].id);
+    expect(await prisma.userSubscription.count({where:{userId:u.id,status:'PENDING'}})).toBe(1);
+  });
+  test('price changes do not create an unconfirmed checkout', async () => {
+    const u=await user(), p=await plan();
+    await expect(engine.startCheckout(u.id,{planId:p.id,expectedAmountMinor:9999})).rejects.toMatchObject({status:409});
+    expect(await prisma.userSubscription.count({where:{userId:u.id}})).toBe(0);
+  });
+  test('free plan activates without contacting PayPal', async () => {
+    const u=await user(), p=await plan(0);
+    const sub=await engine.startCheckout(u.id,{planId:p.id,expectedAmountMinor:0});
+    expect(sub.status).toBe('ACTIVE');
+    expect((await prisma.user.findUnique({where:{id:u.id}})).role).toBe('OWNER');
+    expect(provider.create).not.toHaveBeenCalled();
+  });
+  test('coupon capacity reserved under concurrency and released on safe cancellation', async () => {
+    const u=await user(), v=await user(), p=await plan(), c=await coupon(p.id);
+    const results=await Promise.allSettled([u,v].map(x=>engine.startCheckout(x.id,{planId:p.id,couponId:c.id,expectedAmountMinor:9000})));
+    const accepted=results.filter(x=>x.status==='fulfilled');
+    expect(accepted).toHaveLength(1);
+    expect((await prisma.coupon.findUnique({where:{id:c.id}})).usedCount).toBe(1);
+    await engine.cancelCheckout(accepted[0].value.userId,accepted[0].value.id);
+    expect((await prisma.coupon.findUnique({where:{id:c.id}})).usedCount).toBe(0);
+  });
+  test('provider timeout after creating order reuses durable request identity', async () => {
+    const u=await user(), p=await plan();
+    const sub=await engine.startCheckout(u.id,{planId:p.id,expectedAmountMinor:10000});
+    const create=provider.create.getMockImplementation();
+    provider.create.mockImplementationOnce(async (...args)=>{await create(...args);throw new Error('response lost');});
+    await expect(engine.createOrder(u.id,sub.id,{})).rejects.toThrow('response lost');
+    const result=await engine.createOrder(u.id,sub.id,{});
+    expect(orders.size).toBe(1);
+    expect(result.orderId).toBe([...orders.keys()][0]);
+    expect(await prisma.payment.count({where:{userId:u.id}})).toBe(1);
+  });
+  test('captured payment with lost response activates exactly once', async () => {
+    const {u,sub,order}=await checkout();
+    orders.get(order.orderId).status='APPROVED';
+    const capture=provider.capture.getMockImplementation();
+    provider.capture.mockImplementationOnce(async (...args)=>{await capture(...args);throw new Error('response lost');});
+    await engine.finalize(order.orderId,u.id,'END_USER');
+    await engine.finalize(order.orderId,u.id,'OWNER');
+    expect(provider.capture).toHaveBeenCalledTimes(1);
+    expect((await prisma.userSubscription.findUnique({where:{id:sub.id}})).status).toBe('ACTIVE');
+    expect((await prisma.user.findUnique({where:{id:u.id}})).role).toBe('OWNER');
+    expect((await prisma.payment.findUnique({where:{subscriptionId:sub.id}})).status).toBe('paid');
+  });
+  test('unapproved checkout cancellation prevents later merchant capture', async () => {
+    const {u,sub,order}=await checkout();
+    await engine.cancelCheckout(u.id,sub.id);
+    orders.get(order.orderId).status='APPROVED';
+    await expect(engine.finalize(order.orderId,u.id,'END_USER')).rejects.toMatchObject({status:409});
+    expect(provider.capture).not.toHaveBeenCalled();
+  });
+  test('cross-account verification is denied', async () => {
+    const {order}=await checkout();
+    const stranger=await user();
+    await expect(engine.finalize(order.orderId,stranger.id,'END_USER')).rejects.toMatchObject({status:404});
+    expect(provider.get).toHaveBeenCalledTimes(1); // createOrder's provider lookup only
+  });
+  test('provider mismatch is flagged, never activates', async () => {
+    const {u,sub,order}=await checkout();
+    orders.get(order.orderId).purchase_units[0].amount.value='1.00';
+    await expect(engine.finalize(order.orderId,u.id,'END_USER')).rejects.toMatchObject({status:409});
+    expect((await prisma.userSubscription.findUnique({where:{id:sub.id}})).checkoutReviewReason).toBe('PROVIDER_ORDER_MISMATCH');
+    expect(provider.capture).not.toHaveBeenCalled();
+  });
+});
