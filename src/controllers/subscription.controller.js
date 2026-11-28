@@ -242,12 +242,10 @@ const subscribe = async (req, res) => {
         const userId = req.user.id;
 
         const plan = await prisma.subscriptionPlan.findUnique({ where: { id: planId } });
-        if (!plan) {
-            return res.status(404).json({
-                success: false,
-                message: 'Plan not found.',
-            });
+        if (!plan || plan.status !== 'Active') {
+            return res.status(404).json({ success: false, message: 'This plan is no longer available.' });
         }
+        if (req.user.role === 'ADMIN') return res.status(403).json({ success: false, message: 'Use a customer account to purchase a plan.' });
 
         let resolvedCouponId = couponId || null;
         const couponInput = code || couponCode;
@@ -311,11 +309,16 @@ const subscribe = async (req, res) => {
                 return { conflict: true, existingSubscription: existingActive };
             }
 
-            // Replace abandoned pending checkouts so owners can retry payment.
-            await tx.userSubscription.updateMany({
+            // Reuse a matching pending checkout; never silently abandon a payable order.
+            const pending = await tx.userSubscription.findFirst({
                 where: { userId, status: 'PENDING' },
-                data: { status: 'CANCELLED' },
+                orderBy: { createdAt: 'desc' },
+                include: { plan: true, coupon: true, payment: true },
             });
+            if (pending) {
+                if (pending.planId === planId && (pending.couponId || null) === resolvedCouponId && !activateNow) return pending;
+                return { checkoutConflict: true };
+            }
 
             // Coupon use is counted only after PayPal capture (or free activate).
             if (resolvedCouponId && subscriptionStatus === 'ACTIVE') {
@@ -354,6 +357,7 @@ const subscribe = async (req, res) => {
             timeout: 10000,
         });
 
+        if (subscription?.checkoutConflict) return res.status(409).json({ success: false, message: 'An existing checkout must be resolved before changing plans or coupons.' });
         if (subscription && subscription.conflict === true) {
             return res.status(400).json({
                 success: false,
@@ -367,7 +371,7 @@ const subscribe = async (req, res) => {
             message: activateNow
                 ? 'Subscription activated. You can add listings from your dashboard.'
                 : 'Subscription created. Complete PayPal payment to activate.',
-            needsPayment: !activateNow,
+            needsPayment: subscription.status !== 'ACTIVE',
             amount: chargeAmount,
             currency: 'USD',
             paypalConfigured: paypalReady,

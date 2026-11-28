@@ -53,6 +53,7 @@ const globalLimiter = makeLimiter({
 const authLimiter = makeLimiter({
     windowMs: 15 * 60 * 1000,
     max: 30,
+    skip: (req) => req.method === 'GET' && req.path === '/me',
     message: 'Too many authentication attempts. Please try again after 15 minutes.',
 });
 

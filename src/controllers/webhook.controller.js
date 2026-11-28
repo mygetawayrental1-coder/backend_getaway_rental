@@ -43,8 +43,11 @@ async function handleClerk(req, res) {
 
 async function handlePayPal(req, res) {
     try {
+        const { verifyPayPalWebhook } = require('../services/paypalWebhook.service');
+        if (!(await verifyPayPalWebhook(req))) return res.status(401).json({ error: 'Invalid PayPal webhook signature' });
         const event = req.body || {};
         const type = event.event_type || event.eventType;
+        if (!['CHECKOUT.ORDER.APPROVED', 'PAYMENT.CAPTURE.COMPLETED'].includes(type)) return res.json({ received: true, ignored: true });
         const resource = event.resource || {};
         const relatedOrder = resource.supplementary_data?.related_ids?.order_id;
         const resolvedId =

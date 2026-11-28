@@ -1,4 +1,6 @@
 const prisma = require('../config/database');
+const { Prisma } = require('@prisma/client');
+const { createHash } = require('node:crypto');
 const {
   client: paypalClient,
   isPayPalConfigured,
@@ -93,6 +95,23 @@ async function createPayPalOrderForSubscription({ userId, subscriptionId, return
     throw err;
   }
 
+  const existing = await prisma.payment.findUnique({ where: { subscriptionId } });
+  if (existing) {
+    if (existing.status === 'paid') {
+      const err = new Error('Payment already received. Check your payment status.');
+      err.status = 409;
+      throw err;
+    }
+    const orders = new OrdersController(paypalClient);
+    const { result: prior } = await orders.getOrder({ id: existing.paypalOrderId });
+    if (prior.status === 'CREATED' || prior.status === 'PAYER_ACTION_REQUIRED' || prior.status === 'SAVED') {
+      return { orderId: prior.id, amount: existing.amount, currency: existing.currency, paymentId: existing.id,
+        approvalUrl: prior.links?.find((link) => ['approve', 'payer-action'].includes(link.rel))?.href, mode: getPayPalMode() };
+    }
+    const err = new Error('A previous payment needs verification before another checkout can start.');
+    err.status = 409;
+    throw err;
+  }
   const chargeAmount = expectedSubscriptionAmount(owned);
   if (chargeAmount <= 0) {
     const err = new Error('No payment required for this subscription.');
@@ -133,12 +152,15 @@ async function createPayPalOrderForSubscription({ userId, subscriptionId, return
       },
     },
     prefer: 'return=representation',
+    paypalRequestId: createHash('sha256').update('subscription-order:' + subscriptionId).digest('hex').slice(0, 38),
   };
 
   const { result: order } = await ordersController.createOrder(orderPayload);
 
-  const payment = await prisma.payment.create({
-    data: {
+  const payment = await prisma.payment.upsert({
+    where: { subscriptionId },
+    update: {},
+    create: {
       paypalOrderId: order.id,
       amount: chargeAmount,
       currency: 'USD',
@@ -149,6 +171,11 @@ async function createPayPalOrderForSubscription({ userId, subscriptionId, return
     },
   });
 
+  if (payment.paypalOrderId !== order.id) {
+    const err = new Error('Another checkout already exists. Resume that checkout.');
+    err.status = 409;
+    throw err;
+  }
   return {
     orderId: order.id,
     amount: chargeAmount,
@@ -199,40 +226,56 @@ const createOrder = async (req, res) => {
   }
 };
 
-async function activateSubscriptionAfterPayment(subscriptionId, userId) {
-  const sub = await prisma.userSubscription.findUnique({
-    where: { id: subscriptionId },
-  });
-  if (!sub || sub.status !== 'PENDING') {
-    return false;
-  }
+// Commit local payment and entitlement changes together; provider capture is external.
+async function persistVerifiedCapture(paymentId, captureId) {
+  return prisma.$transaction(async (tx) => {
+    const current = await tx.payment.findUnique({ where: { id: paymentId }, include: { subscription: true } });
+    if (!current) throw new Error('Payment record disappeared.');
+    const sub = current.subscription;
+    if (!sub || !['PENDING', 'ACTIVE'].includes(sub.status)) {
+      await tx.payment.update({ where: { id: paymentId }, data: { status: 'paid', paypalPaymentId: captureId || current.paypalPaymentId } });
+      return { requiresReview: true };
+    }
+    const other = await tx.userSubscription.findFirst({ where: { userId: current.userId, status: 'ACTIVE', id: { not: sub.id } } });
+    if (other) {
+      await tx.payment.update({ where: { id: paymentId }, data: { status: 'paid', paypalPaymentId: captureId || current.paypalPaymentId } });
+      return { requiresReview: true };
+    }
+    if (sub.status === 'PENDING') {
+      // Do not strand a verified paid customer when a legacy coupon was already exhausted.
+      // Coupon exceptions remain visible in reconciliation logs.
+      if (sub.couponId) {
+        const coupon = await tx.coupon.findUnique({ where: { id: sub.couponId } });
+        if (coupon && (coupon.maxUses == null || coupon.usedCount < coupon.maxUses)) {
+          await tx.coupon.update({ where: { id: sub.couponId }, data: { usedCount: { increment: 1 } } });
+        } else console.warn('[payments] coupon capacity requires review', paymentId);
+      }
+      await tx.userSubscription.update({ where: { id: sub.id }, data: { status: 'ACTIVE' } });
+    }
+    await tx.user.updateMany({ where: { id: current.userId, role: { not: 'ADMIN' } }, data: { role: 'OWNER' } });
+    const payment = await tx.payment.update({
+      where: { id: paymentId },
+      data: { status: 'paid', paypalPaymentId: captureId || current.paypalPaymentId },
+      include: { subscription: { include: { plan: true } }, user: { select: { id: true, email: true, firstName: true, lastName: true } } },
+    });
+    return { payment };
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+}
 
-  if (sub.couponId) {
+async function finishVerifiedPayment(paymentId, captureId) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      await applyCoupon(sub.couponId);
-    } catch (err) {
-      console.warn('[payments] coupon increment skipped:', err.message);
+      const result = await persistVerifiedCapture(paymentId, captureId);
+      if (result.requiresReview) {
+        const error = new Error('Payment received; subscription requires review. Do not pay again.');
+        error.status = 409;
+        throw error;
+      }
+      return result.payment;
+    } catch (error) {
+      if (error.code !== 'P2034' || attempt === 2) throw error;
     }
   }
-
-  await prisma.userSubscription.update({
-    where: { id: subscriptionId },
-    data: { status: 'ACTIVE' },
-  });
-
-  const user = await prisma.user.findUnique({ where: { id: userId } });
-  if (user && user.role !== 'ADMIN' && user.role !== 'OWNER') {
-    await prisma.user.update({
-      where: { id: userId },
-      data: { role: 'OWNER' },
-    });
-  }
-  try {
-    await reconcileUserRole(userId);
-  } catch (_) {
-    /* optional */
-  }
-  return true;
 }
 
 async function finalizePayPalOrder(orderId, { actorUserId, actorRole } = {}) {
@@ -250,53 +293,40 @@ async function finalizePayPalOrder(orderId, { actorUserId, actorRole } = {}) {
     err.status = 403;
     throw err;
   }
-  if (pending.status === 'paid') {
-    return prisma.payment.findUnique({
-      where: { paypalOrderId: orderId },
-      include: {
-        subscription: { include: { plan: true } },
-        user: {
-          select: { id: true, email: true, firstName: true, lastName: true },
-        },
-      },
-    });
-  }
+  if (pending.status === 'paid') return finishVerifiedPayment(pending.id, pending.paypalPaymentId);
 
   const ordersController = new OrdersController(paypalClient);
-  let captureData;
-  try {
-    const { result } = await ordersController.captureOrder({
-      id: orderId,
-      prefer: 'return=representation',
-    });
-    captureData = result;
-  } catch (captureErr) {
-    const already = String(captureErr.message || '').toLowerCase();
-    if (already.includes('already captured') || already.includes('order already')) {
+  // Always read provider state first; never capture cancelled or superseded checkouts.
+  let { result: captureData } = await ordersController.getOrder({ id: orderId });
+  if (captureData.status !== 'COMPLETED') {
+    if (pending.subscription?.status !== 'PENDING') {
+      const err = new Error('Checkout is no longer eligible for capture.'); err.status = 409; throw err;
+    }
+    if (captureData.status !== 'APPROVED') {
+      const err = new Error('Payment is not yet confirmed. Do not pay again until status is resolved.');
+      err.status = 409; throw err;
+    }
+    try {
+      const { result } = await ordersController.captureOrder({
+        id: orderId, prefer: 'return=representation',
+        paypalRequestId: createHash('sha256').update('capture:' + orderId).digest('hex').slice(0, 38),
+      });
+      captureData = result;
+    } catch (error) {
+      // A timeout can mean capture succeeded: read the authoritative provider state.
       const { result } = await ordersController.getOrder({ id: orderId });
       captureData = result;
-    } else {
-      await prisma.payment.update({
-        where: { paypalOrderId: orderId },
-        data: { status: 'failed' },
-      });
-      throw captureErr;
+      if (captureData.status !== 'COMPLETED') throw error;
     }
   }
-
-  if (captureData.status !== 'COMPLETED') {
-    await prisma.payment.update({
-      where: { paypalOrderId: orderId },
-      data: { status: 'failed' },
-    });
-    const err = new Error('Payment not completed.');
-    err.status = 400;
-    throw err;
+  const capture = captureData.purchaseUnits?.[0]?.payments?.captures?.[0];
+  if (captureData.status !== 'COMPLETED' || capture?.status !== 'COMPLETED') {
+    const err = new Error('Payment is still processing. Do not pay again.');
+    err.status = 409; throw err;
   }
-
   const paid = capturedAmount(captureData);
   const expected = Math.round(Number(pending.amount) * 100) / 100;
-  if (paid == null || Math.abs(paid - expected) > 0.05) {
+  if (paid == null || Math.round(paid * 100) !== Math.round(expected * 100) || capture.amount?.currencyCode !== pending.currency) {
     await prisma.payment.update({
       where: { paypalOrderId: orderId },
       data: { status: 'failed' },
@@ -309,27 +339,7 @@ async function finalizePayPalOrder(orderId, { actorUserId, actorRole } = {}) {
   const captureId =
     captureData.purchaseUnits?.[0]?.payments?.captures?.[0]?.id;
 
-  const payment = await prisma.payment.update({
-    where: { paypalOrderId: orderId },
-    data: {
-      paypalPaymentId: captureId,
-      status: 'paid',
-    },
-    include: {
-      subscription: { include: { plan: true } },
-      user: {
-        select: { id: true, email: true, firstName: true, lastName: true },
-      },
-    },
-  });
-
-  if (payment.subscriptionId) {
-    await activateSubscriptionAfterPayment(
-      payment.subscriptionId,
-      pending.userId,
-    );
-  }
-  return payment;
+  return finishVerifiedPayment(pending.id, captureId);
 }
 
 const verifyPayment = async (req, res) => {
@@ -483,5 +493,6 @@ module.exports = {
   getPayPalStatus,
   finalizePayPalOrder,
   createPayPalOrderForSubscription,
+  finishVerifiedPayment,
   expectedSubscriptionAmount,
 };
