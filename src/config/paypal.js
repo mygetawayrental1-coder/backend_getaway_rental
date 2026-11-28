@@ -27,8 +27,8 @@ if (process.env.PAYPAL_CLIENT_ID && process.env.PAYPAL_CLIENT_SECRET) {
     environment,
     logging: {
       logLevel: LogLevel.Info,
-      logRequest: { logBody: true },
-      logResponse: { logHeaders: true },
+      logRequest: { logBody: false },
+      logResponse: { logHeaders: false },
     },
   });
   console.log(`✓ PayPal client initialized (${paypalEnvironmentName})`);

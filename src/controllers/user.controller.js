@@ -297,7 +297,13 @@ const deleteUser = async (req, res) => {
             }
         }
 
-        await prisma.user.delete({ where: { id } });
+        const { locked } = require('../services/checkoutEngine.service');
+        const deleted = await locked(id, async tx => {
+            if (await tx.payment.count({ where: { userId: id } }) || await tx.userSubscription.count({ where: { userId: id, status: 'PENDING' } })) return false;
+            await tx.user.delete({ where: { id } });
+            return true;
+        });
+        if (!deleted) return res.status(409).json({ success: false, message: 'Account has payment records or pending checkout. Suspend instead of deleting.' });
 
         res.json({
             success: true,

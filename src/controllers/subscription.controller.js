@@ -238,163 +238,12 @@ const deletePlan = async (req, res) => {
 // Subscribe to a plan
 const subscribe = async (req, res) => {
     try {
-        const { planId, couponId, code, couponCode } = req.body;
-        const userId = req.user.id;
-
-        const plan = await prisma.subscriptionPlan.findUnique({ where: { id: planId } });
-        if (!plan || plan.status !== 'Active') {
-            return res.status(404).json({ success: false, message: 'This plan is no longer available.' });
-        }
-        if (req.user.role === 'ADMIN') return res.status(403).json({ success: false, message: 'Use a customer account to purchase a plan.' });
-
-        let resolvedCouponId = couponId || null;
-        const couponInput = code || couponCode;
-
-        if (resolvedCouponId || couponInput) {
-            const validation = await validateCouponForPlan({
-                couponId: resolvedCouponId || undefined,
-                code: couponInput || undefined,
-                planId,
-            });
-            if (!validation.valid) {
-                return res.status(400).json({
-                    success: false,
-                    message: validation.message || 'Invalid coupon.',
-                });
-            }
-            resolvedCouponId = validation.coupon.id;
-        }
-
-        const startDate = new Date();
-        // Plans do not expire — keep a far-future endDate for DB schema only.
-        const endDate = new Date('9999-12-31T00:00:00.000Z');
-
-        // Compute charge (plan specialPrice/price + coupon). Used to decide PayPal vs free activate.
-        let chargeAmount =
-            plan.specialPrice != null && plan.specialPrice > 0 ? plan.specialPrice : plan.price;
-        let appliedCoupon = null;
-        if (resolvedCouponId) {
-            appliedCoupon = await prisma.coupon.findUnique({ where: { id: resolvedCouponId } });
-            if (appliedCoupon && appliedCoupon.isActive) {
-                if (appliedCoupon.discountType === 'PERCENT') {
-                    chargeAmount = chargeAmount * (1 - appliedCoupon.discountValue / 100);
-                } else if (appliedCoupon.discountType === 'FIXED') {
-                    chargeAmount = Math.max(0, chargeAmount - appliedCoupon.discountValue);
-                }
-            }
-        }
-        chargeAmount = Math.round(chargeAmount * 100) / 100;
-
-        // Free (or $0 after coupon) → activate now.
-        // Paid plans always require PayPal (fail closed). Admin assign still bypasses.
-        const paypalReady = isPayPalConfigured();
-        if (chargeAmount > 0 && !paypalReady) {
-            return res.status(503).json({
-                success: false,
-                message: 'Payment is required for this plan, but PayPal is not configured. Please try again later.',
-            });
-        }
-        const activateNow = chargeAmount <= 0;
-        const subscriptionStatus = activateNow ? 'ACTIVE' : 'PENDING';
-
-        const subscription = await prisma.$transaction(async (tx) => {
-            const existingActive = await tx.userSubscription.findFirst({
-                where: {
-                    userId,
-                    status: 'ACTIVE',
-                },
-            });
-
-            if (existingActive) {
-                return { conflict: true, existingSubscription: existingActive };
-            }
-
-            // Reuse a matching pending checkout; never silently abandon a payable order.
-            const pending = await tx.userSubscription.findFirst({
-                where: { userId, status: 'PENDING' },
-                orderBy: { createdAt: 'desc' },
-                include: { plan: true, coupon: true, payment: true },
-            });
-            if (pending) {
-                if (pending.planId === planId && (pending.couponId || null) === resolvedCouponId && !activateNow) return pending;
-                return { checkoutConflict: true };
-            }
-
-            // Coupon use is counted only after PayPal capture (or free activate).
-            if (resolvedCouponId && subscriptionStatus === 'ACTIVE') {
-                await applyCoupon(resolvedCouponId, tx);
-            }
-
-            const newSub = await tx.userSubscription.create({
-                data: {
-                    userId,
-                    planId,
-                    couponId: resolvedCouponId,
-                    startDate,
-                    endDate,
-                    status: subscriptionStatus,
-                },
-                include: {
-                    plan: true,
-                    coupon: true,
-                },
-            });
-
-            if (subscriptionStatus === 'ACTIVE') {
-                const user = await tx.user.findUnique({ where: { id: userId } });
-                if (user && user.role !== 'ADMIN' && user.role !== 'OWNER') {
-                    await tx.user.update({
-                        where: { id: userId },
-                        data: { role: 'OWNER' }
-                    });
-                }
-            }
-
-            return newSub;
-        }, {
-            isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
-            maxWait: 5000,
-            timeout: 10000,
-        });
-
-        if (subscription?.checkoutConflict) return res.status(409).json({ success: false, message: 'An existing checkout must be resolved before changing plans or coupons.' });
-        if (subscription && subscription.conflict === true) {
-            return res.status(400).json({
-                success: false,
-                message: 'You already have an active subscription.',
-                data: subscription.existingSubscription,
-            });
-        }
-
-        res.status(201).json({
-            success: true,
-            message: activateNow
-                ? 'Subscription activated. You can add listings from your dashboard.'
-                : 'Subscription created. Complete PayPal payment to activate.',
-            needsPayment: subscription.status !== 'ACTIVE',
-            amount: chargeAmount,
-            currency: 'USD',
-            paypalConfigured: paypalReady,
-            data: subscription,
-        });
-    } catch (error) {
-        if (error.code === 'P2034') {
-            return res.status(409).json({
-                success: false,
-                message: 'Subscription request conflicted. Please try again.',
-            });
-        }
-        if (error.message && /coupon/i.test(error.message)) {
-            return res.status(400).json({
-                success: false,
-                message: error.message,
-            });
-        }
-        console.error('Subscribe error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Failed to subscribe.',
-        });
+        const sub = await require('../services/checkoutEngine.service').startCheckout(req.user.id, req.body);
+        const amount = sub.checkoutAmountMinor == null ? sub.payment?.amount ?? null : sub.checkoutAmountMinor / 100;
+        res.status(201).json({ success: true, message: sub.status === 'ACTIVE' ? 'Subscription activated.' : 'Checkout ready.',
+            needsPayment: sub.status !== 'ACTIVE', amount, currency: sub.checkoutCurrency || 'USD', data: sub });
+    } catch (err) {
+        res.status(err.status || (['P2034','P2002'].includes(err.code) ? 409 : 500)).json({ success: false, message: err.status ? err.message : 'Checkout temporarily unavailable. Please retry.' });
     }
 };
 
@@ -432,117 +281,42 @@ const getMySubscription = async (req, res) => {
 const adminAssignSubscription = async (req, res) => {
     try {
         const { userId } = req.params;
-        const { planId, isCustom, customName, customMaxProperties, customDurationMonths } = req.body;
-
-        let finalPlanId = planId;
-        // Plans do not expire — keep a far-future endDate for DB schema only.
-        const endDate = new Date('9999-12-31T00:00:00.000Z');
-
-        // 1. If custom, create a new SubscriptionPlan on the fly
-        if (isCustom) {
-            const newPlan = await prisma.subscriptionPlan.create({
-                data: {
-                    name: customName || `Custom Plan - ${userId}`,
-                    price: 0,
-                    duration: 'Custom',
-                    maxProperties: parseInt(customMaxProperties, 10) || 1,
-                    features: JSON.stringify(["Custom manual limits"]),
-                    status: 'Active'
-                }
-            });
-            finalPlanId = newPlan.id;
-        } else {
-            // 2. Predefined plan
-            if (!planId) {
-                return res.status(400).json({ success: false, message: 'planId is required for predefined plans' });
-            }
-            const plan = await prisma.subscriptionPlan.findUnique({ where: { id: planId } });
-            if (!plan) return res.status(404).json({ success: false, message: 'Plan not found' });
-        }
-
-        // Cancel existing active subscriptions
-        await prisma.userSubscription.updateMany({
-            where: { userId, status: 'ACTIVE' },
-            data: { status: 'CANCELLED' }
+        const { planId, isCustom, customName, customMaxProperties } = req.body;
+        const { locked } = require('../services/checkoutEngine.service');
+        const sub = await locked(userId, async tx => {
+            const user = await tx.user.findUnique({ where: { id: userId } });
+            if (!user || !user.isActive || user.role === 'ADMIN') throw Object.assign(new Error('Active customer required.'), { status: 400 });
+            if (await tx.userSubscription.findFirst({ where: { userId, OR: [{ status: 'PENDING' }, { checkoutReviewReason: { not: null } }] } }))
+                throw Object.assign(new Error('Resolve the customer checkout before assigning a plan.'), { status: 409 });
+            const plan = isCustom ? await tx.subscriptionPlan.create({ data: {
+                name: customName || 'Custom manual plan', price: 0, duration: 'Custom',
+                maxProperties: Math.max(1, parseInt(customMaxProperties, 10) || 1),
+                features: JSON.stringify(['Custom manual limits']), status: 'Inactive'
+            } }) : await tx.subscriptionPlan.findUnique({ where: { id: planId || '' } });
+            if (!plan) throw Object.assign(new Error('Plan not found.'), { status: 404 });
+            await tx.userSubscription.updateMany({ where: { userId, status: 'ACTIVE' }, data: { status: 'CANCELLED' } });
+            const result = await tx.userSubscription.create({ data: {
+                userId, planId: plan.id, status: 'ACTIVE', endDate: new Date('9999-12-31T00:00:00.000Z')
+            }, include: { plan: true } });
+            await tx.user.update({ where: { id: userId }, data: { role: 'OWNER' } });
+            return result;
         });
-
-        // Create new subscription
-        const sub = await prisma.userSubscription.create({
-            data: {
-                userId,
-                planId: finalPlanId,
-                status: 'ACTIVE',
-                startDate: new Date(),
-                endDate,
-                autoRenew: false
-            },
-            include: { plan: true }
-        });
-
-        const user = await prisma.user.findUnique({ where: { id: userId } });
-        if (user && user.role !== 'ADMIN' && user.role !== 'OWNER') {
-            await prisma.user.update({
-                where: { id: userId },
-                data: { role: 'OWNER' },
-            });
-        }
-
-        res.json({
-            success: true,
-            message: 'Subscription assigned successfully.',
-            data: sub
-        });
-    } catch (error) {
-        console.error('Admin assign subscription error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Failed to assign subscription.',
-        });
-    }
+        res.json({ success: true, message: 'Subscription assigned successfully.', data: sub });
+    } catch (err) { res.status(err.status || 500).json({ success: false, message: err.status ? err.message : 'Assignment failed.' }); }
 };
 
 // Cancel subscription (Owner or Admin)
 const cancelSubscription = async (req, res) => {
     try {
-        const userId = req.user.id;
-
-        const subscription = await prisma.userSubscription.findFirst({
-            where: {
-                userId,
-                status: { in: ['ACTIVE', 'PENDING'] },
-            },
+        const { locked } = require('../services/checkoutEngine.service');
+        await locked(req.user.id, async tx => {
+            const sub = await tx.userSubscription.findFirst({ where: { userId: req.user.id, status: 'ACTIVE' } });
+            if (!sub) throw Object.assign(new Error('No active plan.'), { status: 404 });
+            await tx.userSubscription.update({ where: { id: sub.id }, data: { status: 'CANCELLED' } });
+            await tx.user.updateMany({ where: { id: req.user.id, role: 'OWNER' }, data: { role: 'END_USER' } });
         });
-
-        if (!subscription) {
-            return res.status(404).json({
-                success: false,
-                message: 'No active subscription found.',
-            });
-        }
-
-        await prisma.userSubscription.update({
-            where: { id: subscription.id },
-            data: { status: 'CANCELLED' },
-        });
-
-        // Demote to USER immediately when no active plan remains.
-        try {
-            await reconcileUserRole(userId);
-        } catch (reconcileErr) {
-            console.warn('[subscriptions] role reconcile after cancel failed:', reconcileErr.message);
-        }
-
-        res.json({
-            success: true,
-            message: 'Subscription cancelled.',
-        });
-    } catch (error) {
-        console.error('Cancel subscription error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Failed to cancel subscription.',
-        });
-    }
+        res.json({ success: true, message: 'Subscription cancelled.' });
+    } catch (err) { res.status(err.status || 500).json({ success: false, message: err.status ? err.message : 'Cancellation failed.' }); }
 };
 
 module.exports = {

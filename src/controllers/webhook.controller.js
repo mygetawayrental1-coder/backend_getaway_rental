@@ -57,8 +57,16 @@ async function handlePayPal(req, res) {
             return res.json({ received: true, ignored: true });
         }
 
+        const prisma = require('../config/database');
+        const { getPayPalMode } = require('../config/paypal');
+        if (typeof event.id !== 'string' || !event.id) return res.status(400).json({ error: 'Event ID required' });
+        const record = await prisma.payPalWebhookEvent.upsert({ where: { id: event.id }, update: {}, create: { id: event.id, mode: getPayPalMode(), orderId: resolvedId, eventType: type } });
+        if (record.processedAt) return res.json({ received: true, duplicate: true });
+        if (record.mode !== getPayPalMode() || record.orderId !== resolvedId) return res.status(409).json({ error: 'Event conflict' });
+        // Durable inbox; the worker retries if activation or provider lookup is unavailable.
         const { finalizePayPalOrder } = require('./payment.controller');
-        await finalizePayPalOrder(resolvedId);
+        try { await finalizePayPalOrder(resolvedId); await prisma.payPalWebhookEvent.update({ where: { id: event.id }, data: { processedAt: new Date() } }); }
+        catch (err) { console.warn('[webhook] queued for recovery', event.id, err.status || err.code || 'retry'); }
         return res.json({ received: true });
     } catch (err) {
         console.error('[webhook] PayPal handler error', err.message);

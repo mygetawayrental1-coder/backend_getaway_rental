@@ -497,6 +497,19 @@ model UserSubscription {
   coupon   Coupon?          @relation(fields: [couponId], references: [id], onDelete: SetNull)
   payment  Payment?
 
+  // Durable checkout intent. Null for legacy or manually assigned subscriptions.
+  checkoutAmountMinor Int?
+  checkoutCurrency String?
+  checkoutMode String?
+  checkoutRequestId String? @unique
+  checkoutRequestBody Json?
+  checkoutStartedAt DateTime?
+  checkoutCouponReserved Boolean @default(false)
+  checkoutReviewReason String?
+  checkoutNextCheckAt DateTime?
+  checkoutAttempts Int @default(0)
+  @@index([status, checkoutNextCheckAt])
+
   @@index([userId])
   @@index([status])
 }
@@ -1028,4 +1041,14 @@ model SiteSettings {
   updatedAt DateTime @updatedAt
 
   @@index([key])
+}
+
+model PayPalWebhookEvent {
+  id String @id
+  mode String
+  orderId String
+  eventType String
+  processedAt DateTime?
+  createdAt DateTime @default(now())
+  @@index([processedAt, createdAt])
 }
