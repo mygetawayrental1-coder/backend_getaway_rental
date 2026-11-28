@@ -1051,6 +1051,8 @@ model PayPalWebhookEvent {
   orderId String
   eventType String
   processedAt DateTime?
+  nextAttemptAt DateTime @default(now())
   createdAt DateTime @default(now())
+  @@index([mode, processedAt, nextAttemptAt])
   @@index([processedAt, createdAt])
 }

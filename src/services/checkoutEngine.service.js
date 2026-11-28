@@ -209,6 +209,12 @@ async function finalize(orderId, actorUserId, actorRole) {
   catch (e) { await flagReview(sub.id, 'PROVIDER_ORDER_MISMATCH'); throw error(409, REVIEW); }
   if (state.status === 'APPROVED' && !state.capture) {
     if (sub.status !== 'PENDING' || sub.checkoutReviewReason) throw error(409, REVIEW);
+    // Never retry an uncertain capture past PayPal's idempotency retention safety window.
+    // A completed capture is still eligible for activation regardless of age.
+    if (sub.checkoutCaptureStartedAt && Date.now() - sub.checkoutCaptureStartedAt.getTime() >= 5 * 3600000) {
+      await flagReview(sub.id, 'CAPTURE_UNCERTAIN');
+      throw error(409, REVIEW);
+    }
     // Only capture an order after rechecking account and entitlement. Admin writes use the same lock.
     await locked(sub.userId, async tx => {
       const fresh = await tx.userSubscription.findUnique({ where: { id: sub.id }, include });
@@ -216,6 +222,7 @@ async function finalize(orderId, actorUserId, actorRole) {
       const other = await tx.userSubscription.findFirst({ where: { userId: sub.userId, status: 'ACTIVE' } });
       if (!fresh || fresh.status !== 'PENDING' || fresh.checkoutReviewReason || !user?.isActive || user.role === 'ADMIN' || other)
         throw error(409, REVIEW);
+      if (fresh.checkoutCaptureStartedAt && Date.now() - fresh.checkoutCaptureStartedAt.getTime() >= 5 * 3600000) throw error(409, REVIEW);
       if (!fresh.checkoutCaptureStartedAt) await tx.userSubscription.update({ where: { id: sub.id }, data: { checkoutCaptureStartedAt: now() } });
     });
     try { await provider.capture(orderId, requestId('capture', orderId)); }

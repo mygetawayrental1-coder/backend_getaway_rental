@@ -20,10 +20,14 @@ async function recoverPayments() {
       try { const payment = await engine.ensureOrder(row); await engine.finalize(payment.paypalOrderId); }
       catch (err) { if (err.status !== 409) console.warn('[payment-recovery]', row.id, err.status || err.code || 'retry'); }
     }
-    const events = await prisma.payPalWebhookEvent.findMany({ where: { mode: getPayPalMode(), processedAt: null }, take: 20, orderBy: { createdAt: 'asc' } });
+    const events = await prisma.payPalWebhookEvent.findMany({ where: { mode: getPayPalMode(), processedAt: null, nextAttemptAt: { lte: new Date() } }, take: 20, orderBy: [{ nextAttemptAt: 'asc' }, { createdAt: 'asc' }] });
     for (const event of events) {
       try { await engine.finalize(event.orderId); await prisma.payPalWebhookEvent.update({ where: { id: event.id }, data: { processedAt: new Date() } }); }
-      catch { /* Durable inbox: retain unresolved event. */ }
+      catch (err) {
+        // Move an unresolved event to the tail for the next pass without deleting its identity.
+        // Unknown orders and manual-review cases remain available for investigation.
+        await prisma.payPalWebhookEvent.updateMany({ where: { id: event.id, processedAt: null }, data: { nextAttemptAt: new Date(Date.now() + 5 * 60000) } }).catch(() => {});
+      }
     }
   } catch (err) { console.warn('[payment-recovery] batch failed', err.code || 'retry'); }
   finally { running = false; }

@@ -144,4 +144,62 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
     expect((await prisma.userSubscription.findUnique({where:{id:sub.id}})).checkoutReviewReason).toBe('PROVIDER_ORDER_MISMATCH');
     expect(provider.capture).not.toHaveBeenCalled();
   });
+  test('database activation failure after provider capture rolls back and worker repairs without charging again', async () => {
+    const {u,sub,order}=await checkout();
+    orders.get(order.orderId).status='APPROVED';
+    // Inject a real database write failure, not a mocked checkout implementation.
+    await prisma.$executeRawUnsafe(`CREATE FUNCTION ci_reject_activation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.status = 'ACTIVE' AND OLD.status = 'PENDING' THEN RAISE EXCEPTION 'CI activation failure'; END IF; RETURN NEW; END; $$`);
+    try {
+      await prisma.$executeRawUnsafe(`CREATE TRIGGER ci_reject_activation BEFORE UPDATE ON "UserSubscription" FOR EACH ROW EXECUTE FUNCTION ci_reject_activation()`);
+      await expect(engine.finalize(order.orderId,u.id,'END_USER')).rejects.toThrow();
+      expect(orders.get(order.orderId).status).toBe('COMPLETED');
+      expect((await prisma.userSubscription.findUnique({where:{id:sub.id}})).status).toBe('PENDING');
+      expect((await prisma.user.findUnique({where:{id:u.id}})).role).toBe('END_USER');
+      expect((await prisma.payment.findUnique({where:{subscriptionId:sub.id}})).status).toBe('created');
+    } finally {
+      await prisma.$executeRawUnsafe('DROP TRIGGER IF EXISTS ci_reject_activation ON "UserSubscription"');
+      await prisma.$executeRawUnsafe('DROP FUNCTION IF EXISTS ci_reject_activation()');
+    }
+    await require('../../src/services/paymentRecovery.service').recoverPayments();
+    expect(provider.capture).toHaveBeenCalledTimes(1);
+    expect((await prisma.payment.findUnique({where:{subscriptionId:sub.id}})).status).toBe('paid');
+    expect((await prisma.userSubscription.findUnique({where:{id:sub.id}})).status).toBe('ACTIVE');
+    expect((await prisma.user.findUnique({where:{id:u.id}})).role).toBe('OWNER');
+  });
+  test('uncertain capture past idempotency window is flagged instead of retried', async () => {
+    const {u,sub,order}=await checkout();
+    orders.get(order.orderId).status='APPROVED';
+    await prisma.userSubscription.update({where:{id:sub.id},data:{checkoutCaptureStartedAt:new Date(Date.now()-6*3600000)}});
+    await expect(engine.finalize(order.orderId,u.id,'END_USER')).rejects.toMatchObject({status:409});
+    expect(provider.capture).not.toHaveBeenCalled();
+    expect((await prisma.userSubscription.findUnique({where:{id:sub.id}})).checkoutReviewReason).toBe('CAPTURE_UNCERTAIN');
+  });
+  test('already captured payment can activate even after the retry safety window', async () => {
+    const {u,sub,order}=await checkout();
+    orders.get(order.orderId).status='APPROVED';
+    await provider.capture(order.orderId);
+    await prisma.userSubscription.update({where:{id:sub.id},data:{checkoutCaptureStartedAt:new Date(Date.now()-6*3600000)}});
+    await engine.finalize(order.orderId,u.id,'END_USER');
+    expect(provider.capture).toHaveBeenCalledTimes(1);
+    expect((await prisma.userSubscription.findUnique({where:{id:sub.id}})).status).toBe('ACTIVE');
+  });
+  test('unknown webhook does not prevent a later valid event from recovering', async () => {
+    const {u,sub,order}=await checkout();
+    orders.get(order.orderId).status='APPROVED';
+    const unknown='unknown-'+randomUUID(), valid='valid-'+randomUUID();
+    await prisma.userSubscription.update({where:{id:sub.id},data:{checkoutNextCheckAt:new Date(Date.now()+3600000)}});
+    try {
+      await prisma.payPalWebhookEvent.createMany({data:[{id:unknown,mode:'sandbox',orderId:'absent',eventType:'CHECKOUT.ORDER.APPROVED'}, {id:valid,mode:'sandbox',orderId:order.orderId,eventType:'CHECKOUT.ORDER.APPROVED'}]});
+      await require('../../src/services/paymentRecovery.service').recoverPayments();
+      const a=await prisma.payPalWebhookEvent.findUnique({where:{id:unknown}});
+      const b=await prisma.payPalWebhookEvent.findUnique({where:{id:valid}});
+      expect(a.processedAt).toBeNull();
+      expect(a.nextAttemptAt.getTime()).toBeGreaterThan(Date.now());
+      expect(b.processedAt).not.toBeNull();
+      expect((await prisma.user.findUnique({where:{id:u.id}})).role).toBe('OWNER');
+    } finally {
+      await prisma.payPalWebhookEvent.deleteMany({where:{id:{in:[unknown,valid]}}});
+    }
+  });
+
 });

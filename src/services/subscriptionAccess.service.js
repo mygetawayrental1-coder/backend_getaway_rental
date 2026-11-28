@@ -276,32 +276,17 @@ async function getSubscriptionSummary(userId) {
  */
 async function reconcileUserRole(userId) {
     if (!userId) return null;
-
-    const user = await prisma.user.findUnique({
-        where: { id: userId },
-        select: { id: true, role: true },
+    // Use the same lock as checkout activation and cancellation so a stale read
+    // cannot overwrite the role assigned by a just-completed payment.
+    const { locked } = require('./checkoutEngine.service');
+    return locked(userId, async tx => {
+        const user = await tx.user.findUnique({ where: { id: userId }, select: { id: true, role: true } });
+        if (!user || user.role === 'ADMIN') return user;
+        const subscription = await tx.userSubscription.findFirst({ where: { userId, status: 'ACTIVE' }, select: { id: true } });
+        const desired = subscription ? 'OWNER' : 'END_USER';
+        if (user.role === desired) return user;
+        return tx.user.update({ where: { id: userId }, data: { role: desired }, select: { id: true, role: true } });
     });
-    if (!user || user.role === 'ADMIN') return user;
-
-    const subscription = await getActiveSubscription(userId);
-
-    if (subscription && user.role !== 'OWNER') {
-        return prisma.user.update({
-            where: { id: userId },
-            data: { role: 'OWNER' },
-            select: { id: true, role: true },
-        });
-    }
-
-    if (!subscription && user.role === 'OWNER') {
-        return prisma.user.update({
-            where: { id: userId },
-            data: { role: 'END_USER' },
-            select: { id: true, role: true },
-        });
-    }
-
-    return user;
 }
 
 /** Bulk sync roles for admin lists (no-plan → USER, active plan → OWNER). */
