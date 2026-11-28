@@ -504,6 +504,8 @@ model UserSubscription {
   checkoutRequestId String? @unique
   checkoutRequestBody Json?
   checkoutStartedAt DateTime?
+  checkoutCaptureStartedAt DateTime?
+  checkoutPlanSnapshot Json?
   checkoutCouponReserved Boolean @default(false)
   checkoutReviewReason String?
   checkoutNextCheckAt DateTime?

@@ -1,16 +1,9 @@
 const prisma = require('../config/database');
-const { Prisma } = require('@prisma/client');
-const { createHash } = require('node:crypto');
 const {
-  client: paypalClient,
   isPayPalConfigured,
   getPayPalMode,
-  getWebsiteBaseUrl,
 } = require('../config/paypal');
-const { OrdersController } = require('@paypal/paypal-server-sdk');
 const { getPagination, formatPaginatedResponse } = require('../utils/helpers');
-const { reconcileUserRole } = require('../services/subscriptionAccess.service');
-const { applyCoupon } = require('./coupon.controller');
 
 const engine = require('../services/checkoutEngine.service');
 const { quoteMinor } = require('../services/checkoutPolicy');

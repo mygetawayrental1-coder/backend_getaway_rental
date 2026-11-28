@@ -21,7 +21,7 @@ async function locked(userId, fn) {
   }
 }
 
-async function startCheckout(userId, { planId, couponId, couponCode, code }) {
+async function startCheckout(userId, { planId, couponId, couponCode, code, expectedAmountMinor }) {
   if (typeof planId !== 'string' || !planId) throw error(400, 'Select a plan.');
   return locked(userId, async tx => {
     const user = await tx.user.findUnique({ where: { id: userId } });
@@ -49,6 +49,8 @@ async function startCheckout(userId, { planId, couponId, couponCode, code }) {
         throw error(400, 'Coupon is not available for this plan.');
     }
     const amount = quoteMinor(plan, coupon);
+    if (expectedAmountMinor !== undefined && (!Number.isInteger(expectedAmountMinor) || expectedAmountMinor !== amount))
+      throw error(409, 'The price has changed. Refresh pricing and confirm the updated amount.');
     if (amount && !isPayPalConfigured()) throw error(503, 'Payment service temporarily unavailable.');
     // Reserve coupon capacity before accepting payment. Release only after safe cancellation.
     if (coupon) await tx.coupon.update({ where: { id: coupon.id }, data: { usedCount: { increment: 1 } } });
@@ -56,6 +58,7 @@ async function startCheckout(userId, { planId, couponId, couponCode, code }) {
       userId, planId, couponId: coupon?.id, status: amount ? 'PENDING' : 'ACTIVE',
       endDate: new Date('9999-12-31T00:00:00.000Z'),
       checkoutAmountMinor: amount, checkoutCurrency: 'USD', checkoutMode: getPayPalMode(),
+      checkoutPlanSnapshot: { name: plan.name, duration: plan.duration, maxProperties: plan.maxProperties, priceUnit: plan.priceUnit },
       checkoutCouponReserved: !!coupon && !!amount, checkoutNextCheckAt: amount ? now() : null
     }, include });
     if (!amount) await tx.user.update({ where: { id: userId }, data: { role: 'OWNER' } });
@@ -65,10 +68,11 @@ async function startCheckout(userId, { planId, couponId, couponCode, code }) {
 
 function checkoutResponse(sub) {
   if (!sub) return null;
-  return { id: sub.id, planId: sub.planId, planName: sub.plan?.name, duration: sub.plan?.duration,
+  return { id: sub.id, planId: sub.planId, planName: sub.checkoutPlanSnapshot?.name || sub.plan?.name, duration: sub.checkoutPlanSnapshot?.duration || sub.plan?.duration,
     couponCode: sub.coupon?.code || null, status: sub.status, amount: sub.checkoutAmountMinor == null ? sub.payment?.amount ?? null : sub.checkoutAmountMinor / 100,
     currency: sub.checkoutCurrency || sub.payment?.currency || 'USD', orderId: sub.payment?.paypalOrderId || null,
     paymentStatus: sub.payment?.status || null, reviewRequired: !!sub.checkoutReviewReason,
+    canCancel: sub.status === 'PENDING' && !sub.checkoutCaptureStartedAt && (!!sub.payment || !sub.checkoutStartedAt) && sub.checkoutAmountMinor != null && !sub.checkoutReviewReason,
     canCancelWithoutOrder: sub.status === 'PENDING' && !sub.checkoutStartedAt && !sub.payment && sub.checkoutAmountMinor != null && !sub.checkoutReviewReason };
 }
 async function currentCheckout(userId) {
@@ -99,7 +103,7 @@ async function prepareOrder(userId, subscriptionId, options) {
     if (sub.checkoutAmountMinor == null || sub.checkoutAmountMinor <= 0) throw error(409, 'Legacy checkout requires review.');
     if (sub.checkoutRequestId) return sub;
     const payload = { intent: 'CAPTURE', purchase_units: [{ custom_id: sub.id,
-      description: ('MyGetawayRental — ' + sub.plan.name).slice(0, 120),
+      description: ('MyGetawayRental — ' + (sub.checkoutPlanSnapshot?.name || sub.plan.name)).slice(0, 120),
       amount: { currency_code: sub.checkoutCurrency, value: (sub.checkoutAmountMinor / 100).toFixed(2) } }],
       application_context: { brand_name: 'MyGetawayRental', user_action: 'PAY_NOW', shipping_preference: 'NO_SHIPPING', ...returnUrls(sub, options) } };
     return tx.userSubscription.update({ where: { id: sub.id }, data: {
@@ -121,7 +125,7 @@ async function ensureOrder(sub) {
   if (!order.id) throw error(503, 'PayPal order reference unavailable.');
   return locked(sub.userId, async tx => {
     const current = await tx.userSubscription.findUnique({ where: { id: sub.id }, include });
-    if (!current || current.checkoutRequestId !== sub.checkoutRequestId) throw error(409, REVIEW);
+    if (!current || current.status !== 'PENDING' || current.checkoutRequestId !== sub.checkoutRequestId) throw error(409, REVIEW);
     if (current.payment && current.payment.paypalOrderId !== order.id) throw error(409, REVIEW);
     return current.payment || tx.payment.create({ data: {
       paypalOrderId: order.id, amount: sub.checkoutAmountMinor / 100, currency: sub.checkoutCurrency,
@@ -140,21 +144,24 @@ async function releaseCheckout(tx, sub) {
 }
 
 async function cancelCheckout(userId, id) {
-  // No cancellation while provider creation or capture is uncertain. A provider-voided order is safe.
+  // Unapproved orders use merchant-side capture only. Local cancellation and the capture claim share a user lock.
   const sub = await prisma.userSubscription.findFirst({ where: { id, userId }, include });
   if (!sub || sub.status !== 'PENDING') throw error(409, 'No pending checkout.');
   if (sub.checkoutReviewReason || sub.checkoutAmountMinor == null) throw error(409, REVIEW);
+  let safeOrder = false;
   let voided = false;
   if (sub.payment) {
     ensureMode(sub);
     const state = checkOrder(await provider.get(sub.payment.paypalOrderId), sub, sub.payment);
     voided = state.status === 'VOIDED' && !state.capture;
-    if (!voided) throw error(409, 'Existing PayPal order must be resolved before cancellation.');
+    safeOrder = !state.capture && ['VOIDED','CREATED','SAVED','PAYER_ACTION_REQUIRED'].includes(state.status);
+    if (!safeOrder) throw error(409, 'Existing PayPal order must be resolved before cancellation.');
   } else if (sub.checkoutStartedAt) throw error(409, 'Order creation is still being reconciled.');
   return locked(userId, async tx => {
     const fresh = await tx.userSubscription.findUnique({ where: { id }, include });
     if (!fresh || fresh.status !== 'PENDING' || fresh.checkoutReviewReason ||
-        (fresh.checkoutStartedAt && (!voided || fresh.payment?.paypalOrderId !== sub.payment?.paypalOrderId)) ||
+        (fresh.checkoutCaptureStartedAt && !voided) ||
+        (fresh.checkoutStartedAt && (!safeOrder || fresh.payment?.paypalOrderId !== sub.payment?.paypalOrderId)) ||
         fresh.payment?.status === 'paid') throw error(409, 'Checkout changed. Check its status.');
     if (fresh.payment) await tx.payment.update({ where: { id: fresh.payment.id }, data: { status: 'failed' } });
     return releaseCheckout(tx, fresh);
@@ -195,6 +202,7 @@ async function finalize(orderId, actorUserId, actorRole) {
   ensureMode(sub);
   if (payment.status === 'refunded') throw error(409, 'Payment refunded.');
   if (payment.status === 'paid' && sub.status === 'ACTIVE' && !sub.checkoutReviewReason) return payment;
+  if (payment.status === 'paid' && sub.status === 'CANCELLED' && !sub.checkoutReviewReason) throw error(409, 'This historical subscription is no longer active.');
   let order = await provider.get(orderId);
   let state;
   try { state = checkOrder(order, sub, payment); }
@@ -208,9 +216,11 @@ async function finalize(orderId, actorUserId, actorRole) {
       const other = await tx.userSubscription.findFirst({ where: { userId: sub.userId, status: 'ACTIVE' } });
       if (!fresh || fresh.status !== 'PENDING' || fresh.checkoutReviewReason || !user?.isActive || user.role === 'ADMIN' || other)
         throw error(409, REVIEW);
+      if (!fresh.checkoutCaptureStartedAt) await tx.userSubscription.update({ where: { id: sub.id }, data: { checkoutCaptureStartedAt: now() } });
     });
-    try { order = await provider.capture(orderId, requestId('capture', orderId)); }
-    catch { order = await provider.get(orderId); }
+    try { await provider.capture(orderId, requestId('capture', orderId)); }
+    catch { /* Capture outcome may be unknown. Always read provider status. */ }
+    order = await provider.get(orderId);
     try { state = checkOrder(order, sub, payment); }
     catch { await flagReview(sub.id, 'CAPTURE_MISMATCH'); throw error(409, REVIEW); }
   }
@@ -234,11 +244,20 @@ async function createOrder(userId, id, options) {
   const sub = await prepareOrder(userId, id, options);
   const payment = await ensureOrder(sub);
   const order = await provider.get(payment.paypalOrderId);
-  const state = checkOrder(order, sub, payment);
+  let state;
+  try { state = checkOrder(order, sub, payment); } catch { await flagReview(sub.id, 'PROVIDER_ORDER_MISMATCH'); throw error(409, REVIEW); }
   if (state.approvalUrl && ['CREATED','SAVED','PAYER_ACTION_REQUIRED'].includes(state.status))
     return { orderId: payment.paypalOrderId, amount: payment.amount, currency: payment.currency, paymentId: payment.id, approvalUrl: state.approvalUrl, mode: getPayPalMode() };
   // Never create another order when the prior order is approved, captured, or unknown.
   return { orderId: payment.paypalOrderId, amount: payment.amount, currency: payment.currency, paymentId: payment.id, needsVerification: true, mode: getPayPalMode() };
 }
 
-module.exports = { locked, startCheckout, checkoutResponse, currentCheckout, cancelCheckout, ensureOrder, createOrder, finalize, flagReview };
+async function expireUnstarted(id, userId) {
+  return locked(userId, async tx => {
+    const sub = await tx.userSubscription.findUnique({ where: { id }, include });
+    if (sub?.status === 'PENDING' && sub.checkoutAmountMinor != null && !sub.checkoutStartedAt && !sub.payment &&
+        !sub.checkoutReviewReason && Date.now() - sub.createdAt.getTime() >= 24 * 3600000)
+      await releaseCheckout(tx, sub);
+  });
+}
+module.exports = { locked, startCheckout, checkoutResponse, currentCheckout, cancelCheckout, ensureOrder, createOrder, finalize, flagReview, expireUnstarted };

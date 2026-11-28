@@ -41,15 +41,15 @@ const syncUser = async (clerkData) => {
 
     const byEmail = await prisma.user.findUnique({ where: { email } });
     if (byEmail) {
-        return prisma.user.update({
-            where: { email },
-            data: { ...profile, clerkId },
-        });
+        // Never transfer an existing account, subscription or payments to another Clerk identity.
+        if (byEmail.clerkId !== clerkId) throw Object.assign(new Error('Account identity conflict.'), { code: 'ACCOUNT_IDENTITY_CONFLICT' });
+        return prisma.user.update({ where: { clerkId }, data: profile });
     }
 
     // Fresh signups start as USER until they buy a plan (then promoted to OWNER).
-    return prisma.user.create({
-        data: {
+    return prisma.user.upsert({
+        where: { clerkId }, update: profile,
+        create: {
             clerkId,
             ...profile,
             isActive: true,

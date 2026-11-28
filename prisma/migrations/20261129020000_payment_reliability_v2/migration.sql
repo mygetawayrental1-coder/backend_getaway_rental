@@ -6,6 +6,8 @@ ALTER TABLE "UserSubscription"
  ADD COLUMN "checkoutRequestId" TEXT,
  ADD COLUMN "checkoutRequestBody" JSONB,
  ADD COLUMN "checkoutStartedAt" TIMESTAMP(3),
+ ADD COLUMN "checkoutCaptureStartedAt" TIMESTAMP(3),
+ ADD COLUMN "checkoutPlanSnapshot" JSONB,
  ADD COLUMN "checkoutCouponReserved" BOOLEAN NOT NULL DEFAULT false,
  ADD COLUMN "checkoutReviewReason" TEXT,
  ADD COLUMN "checkoutNextCheckAt" TIMESTAMP(3),

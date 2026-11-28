@@ -75,7 +75,7 @@ async function validateCouponForPlan({ code, couponId, planId }) {
         if (coupon.planId && coupon.planId !== plan.id) {
             return { valid: false, message: 'This coupon does not apply to the selected plan.' };
         }
-        basePrice = plan.specialPrice != null && plan.specialPrice > 0 ? plan.specialPrice : plan.price;
+        basePrice = plan.specialPrice > 0 && plan.specialPrice < plan.price ? plan.specialPrice : plan.price;
         discountedPrice = computeDiscountedPrice(basePrice, coupon);
     }
 

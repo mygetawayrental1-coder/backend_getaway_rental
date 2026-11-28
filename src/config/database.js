@@ -21,11 +21,11 @@ function createClient() {
     return base.$extends({
         query: {
             $allModels: {
-                async $allOperations({ args, query }) {
+                async $allOperations({ args, query, operation }) {
                     try {
                         return await query(args);
                     } catch (e) {
-                        if (!isRecoverableConnectionError(e)) {
+                        if (!isRecoverableConnectionError(e) || !['findUnique','findUniqueOrThrow','findFirst','findFirstOrThrow','findMany','count','aggregate','groupBy'].includes(operation)) {
                             throw e;
                         }
                         await base.$disconnect().catch(() => {});
