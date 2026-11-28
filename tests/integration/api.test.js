@@ -159,7 +159,9 @@ describe('POST /bookings/check-availability — Validation', () => {
     it('returns 404 when property does not exist', async () => {
         const res = await request(app)
             .post('/bookings/check-availability')
-            .send({ propertyId: 'non-existent', checkin: '2026-09-01', checkout: '2026-09-05' });
+            .send({ propertyId: 'non-existent',
+                checkin: new Date(Date.now() + 30 * 86400000).toISOString().slice(0,10),
+                checkout: new Date(Date.now() + 34 * 86400000).toISOString().slice(0,10) });
         expect(res.status).toBe(404);
         expect(res.body.success).toBe(false);
         expect(res.body.message).toMatch(/not found/i);
