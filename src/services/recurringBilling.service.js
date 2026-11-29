@@ -103,6 +103,7 @@ async function applySales(tx,a,remote,sales){
     const prior=await tx.recurringSale.findUnique({where:{id:data.id}});
     if(prior&&(prior.agreementId!==a.id||prior.amountMinor!==data.amountMinor||prior.paidAt.getTime()!==data.paidAt.getTime())){review='TRANSACTION_ID_CONFLICT';continue;}
     if(prior&&['REFUNDED','REVERSED','PARTIALLY_REFUNDED'].includes(prior.status)&&data.status==='COMPLETED')continue;
+    if(prior&&['REFUNDED','REVERSED'].includes(prior.status)&&!['REFUNDED','REVERSED'].includes(data.status))continue;
     if(prior?.status==='COMPLETED'&&['PENDING','FAILED','DECLINED'].includes(data.status))continue;
     await tx.recurringSale.upsert({where:{id:data.id},create:data,update:{status:data.status,...(prior&&prior.status!==data.status?{reviewedStatus:null}:{})}});
     const term=await tx.userSubscription.findUnique({where:{recurringSaleId:data.id}});
@@ -112,7 +113,7 @@ async function applySales(tx,a,remote,sales){
       if(term&&['REFUNDED','REVERSED'].includes(data.status)&&term.status==='ACTIVE')await tx.userSubscription.update({where:{id:term.id},data:{status:'CANCELLED',billingEndedReason:'RECURRING_PAYMENT_REVERSED',autoRenew:false}});
       continue;
     }
-    if(data.status!=='COMPLETED'||term)continue;
+    if(data.status!=='COMPLETED'||term||prior?.retainedMinor===0)continue;
     if(data.amountMinor!==a.amountMinor){review='RECURRING_AMOUNT_MISMATCH';continue;}
     if(review)continue;
     const user=await tx.user.findUnique({where:{id:a.userId}});

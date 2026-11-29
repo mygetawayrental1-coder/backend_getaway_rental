@@ -59,7 +59,7 @@ async function adjustCredit(tx,term,loss){
     const {term:t,loss:n}=queue.shift();
     if(seen.has(t.id))throw error(409,'Billing credit chain requires review.');
     seen.add(t.id);
-    if(t.status==='PENDING')throw error(409,'Resolve the pending replacement checkout before reconciling its source credit.');
+    if(t.status==='PENDING'&&t.id!==term.id)throw error(409,'Resolve the pending replacement checkout before reconciling its source credit.');
     if(t.billingPaidMinor!=null){
       const next=Math.max(0,t.billingPaidMinor-n);
       await tx.userSubscription.update({where:{id:t.id},data:{billingPaidMinor:next,billingQuote:Prisma.DbNull}});
@@ -78,17 +78,9 @@ async function sameEvents(tx,target,events){
   const latest=await pendingEvents(target,tx);
   if(JSON.stringify(latest.map(e=>e.id).sort())!==JSON.stringify(events.map(e=>e.id).sort()))throw error(409,'New provider events arrived. Refresh the review before confirming.');
 }
-async function finishDisputeEvents(tx,events){
-  for(const event of events.filter(e=>disputeType(e.eventType))){
-    const fresh=await tx.payPalWebhookEvent.findUnique({where:{id:event.id}});
-    if(!fresh?.reviewTargets?.length)continue;
-    const audits=await tx.paymentReconciliation.findMany({where:{mode:mode(),eventIds:{has:event.id}},select:{target:true}});
-    if(fresh.reviewTargets.every(t=>audits.some(a=>a.target===t)))await tx.payPalWebhookEvent.updateMany({where:{id:event.id,processedAt:null},data:{processedAt:new Date(),lastErrorCode:null}});
-  }
-}
 async function record(tx,values,events){
   const result=await tx.paymentReconciliation.create({data:{...values,mode:mode(),eventIds:events.map(e=>e.id)}});
-  await finishDisputeEvents(tx,events);
+  // The inbox worker alone acknowledges a dispute after rechecking every provider transaction.
   return result;
 }
 async function resolveCheckout(adminId,id,body){
@@ -110,14 +102,16 @@ async function resolveCheckout(adminId,id,body){
     await sameEvents(tx,target,events);
     const loss=prior-body.retainedMinor;
     // Full automatic refund may have already zeroed retained funds but left carried credit unadjusted.
-    const creditLoss=sub.checkoutReviewReason==='REFUNDED_REPLACEMENT_CREDIT'?gross:loss;
+    const previous=await tx.paymentReconciliation.findMany({where:{target,mode:mode()},select:{previousRetainedMinor:true,retainedMinor:true}});
+    const previouslyAdjusted=previous.reduce((n,x)=>n+x.previousRetainedMinor-x.retainedMinor,0);
+    const creditLoss=Math.max(loss,gross-body.retainedMinor-previouslyAdjusted);
     const adjustments=await adjustCredit(tx,fresh,creditLoss);
     if(fresh.checkoutCouponReserved&&fresh.couponId&&body.retainedMinor===0)await tx.coupon.updateMany({where:{id:fresh.couponId,usedCount:{gt:0}},data:{usedCount:{decrement:1}}});
     await tx.payment.update({where:{id:pay.id},data:{retainedMinor:body.retainedMinor,paypalPaymentId:capture.id,status:body.retainedMinor===0?(capture.status==='REFUNDED'?'refunded':'reversed'):'paid'}});
     await tx.userSubscription.update({where:{id},data:{checkoutReviewReason:null,checkoutNextCheckAt:null,checkoutResolvedAt:new Date(),checkoutResolution:'ADMIN_FINANCIAL_RECONCILIATION',checkoutResolvedBy:adminId,
       checkoutResolutionNote:body.note.trim(),...(body.retainedMinor===0?{checkoutCouponReserved:false,...(['ACTIVE','PENDING'].includes(fresh.status)?{status:'CANCELLED',billingEndedReason:'PAYMENT_RECONCILED',autoRenew:false}:{})}:{})}});
     await updateRole(tx,sub.userId);
-    return record(tx,{target,userId:sub.userId,adminId,providerReference:capture.id,providerStatus:capture.status,previousRetainedMinor:prior,retainedMinor:body.retainedMinor,reason:sub.checkoutReviewReason,note:body.note.trim(),creditAdjustments:adjustments},events);
+    return record(tx,{target,userId:sub.userId,adminId,providerReference:capture.id,providerStatus:capture.status,previousRetainedMinor:Math.max(prior,gross-previouslyAdjusted),retainedMinor:body.retainedMinor,reason:sub.checkoutReviewReason,note:body.note.trim(),creditAdjustments:adjustments},events);
   });
 }
 async function resolveSale(adminId,id,body){

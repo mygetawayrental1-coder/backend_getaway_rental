@@ -122,11 +122,7 @@ async function processEvent(event){
     }
     else{
       const order=await resolveOrder(event.orderId);
-      if(refundEvent(event.eventType)){
-        const payment=await prisma.payment.findUnique({where:{paypalOrderId:order},select:{subscriptionId:true}});
-        if(payment?.subscriptionId){const target='checkout:'+payment.subscriptionId;await prisma.payPalWebhookEvent.updateMany({where:{id:event.id,NOT:{reviewTargets:{has:target}}},data:{reviewTargets:{push:target}}});}
-        await engine.reconcileRefund(order,event.eventType);
-      }
+      if(refundEvent(event.eventType))await engine.reconcileRefund(order,event.eventType,event.id);
       else{
         try{await engine.finalize(order,undefined,undefined,{allowCapture:event.eventType==='CHECKOUT.ORDER.APPROVED'})}
         catch(e){

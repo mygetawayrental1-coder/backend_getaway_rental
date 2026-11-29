@@ -158,7 +158,7 @@ async function readSavedOrder(sub, payment) {
   }
 }
 async function flagReview(subId, reason) {
-  await prisma.userSubscription.updateMany({ where: { id: subId, status: 'PENDING' }, data: { checkoutReviewReason: reason, checkoutNextCheckAt: null } });
+  await prisma.userSubscription.updateMany({ where: { id: subId, status: 'PENDING',OR:[{checkoutReviewReason:null},{checkoutReviewReason:{in:LOOKUP_REVIEW}}] }, data: { checkoutReviewReason: reason, checkoutNextCheckAt: null } });
 }
 function ensureMode(sub) {
   if (sub.checkoutMode && sub.checkoutMode !== getPayPalMode()) throw error(409, 'Checkout belongs to another payment environment.');
@@ -396,7 +396,7 @@ async function finalize(orderId, actorUserId, actorRole, {allowCapture=true}={})
 }
 
 // Reconcile externally initiated refunds without ever calling a capture or refund endpoint.
-async function reconcileRefund(orderId,eventType){
+async function reconcileRefund(orderId,eventType,eventId){
   const payment=await prisma.payment.findUnique({where:{paypalOrderId:orderId},include:{subscription:{include}}});
   if(!payment?.subscription||payment.type!=='subscription')throw error(404,'Payment not found.');
   const sub=payment.subscription;
@@ -413,6 +413,11 @@ async function reconcileRefund(orderId,eventType){
   return locked(sub.userId,async tx=>{
     const fresh=await tx.userSubscription.findUnique({where:{id:sub.id},include});
     if(!fresh?.payment||fresh.payment.id!==payment.id||(fresh.payment.paypalPaymentId&&fresh.payment.paypalPaymentId!==capture.id))throw error(409,REVIEW);
+    if(eventId){
+      const target='checkout:'+sub.id;
+      const done=await tx.paymentReconciliation.findFirst({where:{target,mode:getPayPalMode(),eventIds:{has:eventId}}});if(done)return {status:'reconciled'};
+      await tx.payPalWebhookEvent.updateMany({where:{id:eventId,NOT:{reviewTargets:{has:target}}},data:{reviewTargets:{push:target}}});
+    }
     if(['refunded','reversed'].includes(fresh.payment.status))return {status:fresh.payment.status};
     if(!full){
       await tx.userSubscription.update({where:{id:sub.id},data:{checkoutReviewReason:fresh.checkoutReviewReason==='PAYMENT_DISPUTE_REVIEW'?'PAYMENT_DISPUTE_REVIEW':partial?'PAYMENT_PARTIALLY_REFUNDED':'PAYMENT_REVERSAL_REVIEW',checkoutNextCheckAt:null}});
