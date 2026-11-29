@@ -23,12 +23,15 @@ const verifyPayment = async (req, res) => {
     catch (err) { fail(res, err); }
 };
 const getCheckout = async (req, res) => {
-    try { res.json({ success: true, data: engine.checkoutResponse(await engine.currentCheckout(req.user.id)) }); }
+    try { const current = await engine.currentCheckout(req.user.id); if (current) await engine.expireCheckout(current.id,req.user.id); res.json({ success:true,data:engine.checkoutResponse(await engine.currentCheckout(req.user.id)) }); }
     catch (err) { fail(res, err); }
 };
 const cancelCheckout = async (req, res) => {
     try { res.json({ success: true, data: engine.checkoutResponse(await engine.cancelCheckout(req.user.id, req.params.id)) }); }
     catch (err) { fail(res, err); }
+};
+const adminResolveCheckout = async (req,res) => {
+    try { res.json({success:true,data:engine.checkoutResponse(await engine.resolveLegacyCheckout(req.user.id,req.params.id,req.body))}); } catch(err){fail(res,err);}
 };
 const adminCheckouts = async (req, res) => {
     try {
@@ -154,5 +157,6 @@ module.exports = {
   getCheckout,
   cancelCheckout,
   adminCheckouts,
+  adminResolveCheckout,
   expectedSubscriptionAmount,
 };

@@ -6,8 +6,8 @@ async function recoverPayments() {
   if (running || !isPayPalConfigured()) return;
   running = true;
   try {
-    const abandoned = await prisma.userSubscription.findMany({ where: { status: 'PENDING', checkoutAmountMinor: { not: null }, checkoutStartedAt: null, checkoutReviewReason: null, createdAt: { lt: new Date(Date.now() - 24 * 3600000) } }, take: 25, select: { id: true, userId: true } });
-    for (const item of abandoned) await engine.expireUnstarted(item.id, item.userId).catch(() => {});
+    const abandoned = await prisma.userSubscription.findMany({ where: { status:'PENDING', checkoutAmountMinor:{not:null}, checkoutCaptureStartedAt:null, checkoutReviewReason:null, createdAt:{lt:new Date(Date.now()-24*3600000)}, OR:[{checkoutStartedAt:null},{payment:{is:{status:{in:['created','failed']},paypalPaymentId:null}}}] }, take:25, orderBy:{updatedAt:'asc'}, select:{id:true,userId:true} });
+    for (const item of abandoned) await engine.expireCheckout(item.id,item.userId).catch(()=>{});
     const rows = await prisma.userSubscription.findMany({ where: { status: 'PENDING', checkoutMode: getPayPalMode(),
       checkoutReviewReason: null, checkoutStartedAt: { not: null }, checkoutNextCheckAt: { lte: new Date() } },
       orderBy: { checkoutNextCheckAt: 'asc' }, take: 20, include: { plan: true, coupon: true, payment: true } });

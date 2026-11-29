@@ -5,6 +5,12 @@ const { error, minor, quoteMinor, requestId, buildOrderPayload, checkOrder } = r
 const include = { plan: true, coupon: true, payment: true };
 const REVIEW = 'Payment needs review. Do not make another payment.';
 const now = () => new Date();
+const CHECKOUT_TTL_MS = 24 * 3600000;
+const LOOKUP_REVIEW = ['PAYPAL_ORDER_NOT_FOUND','PAYPAL_ORDER_ACCESS_DENIED'];
+const unpaid = p => !p || (['created','failed'].includes(p.status) && !p.paypalPaymentId);
+const trackedUncaptured = sub => sub.checkoutAmountMinor != null && sub.checkoutMode === getPayPalMode() && !!sub.checkoutRequestId && !!sub.checkoutStartedAt && !sub.checkoutCaptureStartedAt && unpaid(sub.payment);
+const reviewRecoverable = sub => !sub.checkoutReviewReason || LOOKUP_REVIEW.includes(sub.checkoutReviewReason);
+const closedError = () => Object.assign(error(409, 'Your old checkout has been closed. You can choose a plan and start a new checkout.'), { providerCode:'CHECKOUT_CLOSED' });
 
 // A per-user database lock serializes checkout creation, activation and admin assignment.
 // Serializable isolation plus partial unique indexes guard concurrent writers.
@@ -23,6 +29,8 @@ async function locked(userId, fn) {
 
 async function startCheckout(userId, { planId, couponId, couponCode, code, expectedAmountMinor }) {
   if (typeof planId !== 'string' || !planId) throw error(400, 'Select a plan.');
+  const old = await currentCheckout(userId);
+  if (old?.status === 'PENDING' && Date.now()-old.createdAt.getTime() >= CHECKOUT_TTL_MS) await expireCheckout(old.id, userId);
   return locked(userId, async tx => {
     const user = await tx.user.findUnique({ where: { id: userId } });
     if (!user?.isActive || user.role === 'ADMIN') throw error(403, 'Customer account required.');
@@ -31,6 +39,7 @@ async function startCheckout(userId, { planId, couponId, couponCode, code, expec
     const pending = await tx.userSubscription.findFirst({ where: { userId, status: 'PENDING' }, include });
     const couponInput = String(couponCode || code || '').trim();
     if (pending) {
+      if (pending.checkoutReviewReason) throw error(409, REVIEW);
       if (pending.planId === planId && (couponId ? pending.couponId === couponId : couponInput ?
         pending.coupon?.code.toUpperCase() === couponInput.toUpperCase() : !pending.couponId)) return pending;
       throw error(409, 'Resume or safely cancel the existing checkout before changing plans.');
@@ -72,7 +81,11 @@ function checkoutResponse(sub) {
     couponCode: sub.coupon?.code || null, status: sub.status, amount: sub.checkoutAmountMinor == null ? sub.payment?.amount ?? null : sub.checkoutAmountMinor / 100,
     currency: sub.checkoutCurrency || sub.payment?.currency || 'USD', orderId: sub.payment?.paypalOrderId || null,
     paymentStatus: sub.payment?.status || null, reviewRequired: !!sub.checkoutReviewReason,
-    canCancel: sub.status === 'PENDING' && !sub.checkoutCaptureStartedAt && (!!sub.payment || (!sub.checkoutStartedAt && sub.checkoutAmountMinor != null)) && !sub.checkoutReviewReason,
+    reviewReason: sub.checkoutReviewReason || null,
+    expiresAt: new Date(sub.createdAt.getTime() + CHECKOUT_TTL_MS),
+    canResume: sub.status === 'PENDING' && reviewRecoverable(sub) && (sub.checkoutAmountMinor != null || !!sub.payment),
+    canCancel: sub.status === 'PENDING' && unpaid(sub.payment) && reviewRecoverable(sub) && (!!sub.payment || (!sub.checkoutStartedAt && sub.checkoutAmountMinor != null)),
+    canAdminClose: sub.status === 'PENDING' && unpaid(sub.payment) && !sub.checkoutCaptureStartedAt && sub.checkoutAmountMinor == null && sub.checkoutReviewReason === 'PAYPAL_ORDER_NOT_FOUND' && !!sub.payment,
     canCancelWithoutOrder: sub.status === 'PENDING' && !sub.checkoutStartedAt && !sub.payment && sub.checkoutAmountMinor != null && !sub.checkoutReviewReason };
 }
 async function currentCheckout(userId) {
@@ -93,6 +106,11 @@ async function readSavedOrder(sub, payment) {
     if (e.providerStatus === 404) {
       // A missing provider order is not proof that money was never captured.
       // Preserve the local financial record, stop retries, and surface it to admin.
+      if (sub.status === 'CANCELLED' && unpaid(payment)) throw closedError();
+      if (trackedUncaptured(sub)) {
+        await closeUnpaid(sub, 'ORDER_MISSING_NO_CAPTURE_ATTEMPT');
+        throw closedError();
+      }
       await flagReview(sub.id, 'PAYPAL_ORDER_NOT_FOUND');
       throw Object.assign(error(409, 'PayPal cannot locate this saved order. Contact support with your checkout reference before paying again.'), { providerCode: 'PAYPAL_ORDER_NOT_FOUND' });
     }
@@ -104,7 +122,7 @@ async function readSavedOrder(sub, payment) {
   }
 }
 async function flagReview(subId, reason) {
-  await prisma.userSubscription.updateMany({ where: { id: subId }, data: { checkoutReviewReason: reason, checkoutNextCheckAt: null } });
+  await prisma.userSubscription.updateMany({ where: { id: subId, status: 'PENDING' }, data: { checkoutReviewReason: reason, checkoutNextCheckAt: null } });
 }
 function ensureMode(sub) {
   if (sub.checkoutMode && sub.checkoutMode !== getPayPalMode()) throw error(409, 'Checkout belongs to another payment environment.');
@@ -114,7 +132,7 @@ async function prepareOrder(userId, subscriptionId, options) {
     const sub = await tx.userSubscription.findFirst({ where: { id: subscriptionId, userId }, include });
     if (!sub || sub.status !== 'PENDING') throw error(409, 'Checkout is not pending.');
     ensureMode(sub);
-    if (sub.checkoutReviewReason) throw error(409, REVIEW);
+    if (!reviewRecoverable(sub) || (sub.checkoutReviewReason && !sub.payment)) throw error(409, REVIEW);
     const user = await tx.user.findUnique({where:{id:userId}});
     if (!user?.isActive || user.role === 'ADMIN') throw error(403, 'An active customer account is required.');
     if (sub.payment) return sub;
@@ -149,37 +167,87 @@ async function ensureOrder(sub) {
   });
 }
 
-async function releaseCheckout(tx, sub) {
+async function releaseCheckout(tx, sub, resolution = 'CUSTOMER_CANCELLED_UNPAID', actorId = sub.userId, note = null) {
   if (sub.checkoutCouponReserved && sub.couponId) {
     await tx.coupon.updateMany({ where: { id: sub.couponId, usedCount: { gt: 0 } }, data: { usedCount: { decrement: 1 } } });
   }
   return tx.userSubscription.update({ where: { id: sub.id }, data: {
-    status: 'CANCELLED', checkoutCouponReserved: false, checkoutNextCheckAt: null
+    status: 'CANCELLED', checkoutCouponReserved: false, checkoutNextCheckAt: null, checkoutReviewReason:null,
+    checkoutResolvedAt: now(), checkoutResolution: resolution, checkoutResolvedBy: actorId, checkoutResolutionNote:note
   }, include });
 }
 
-async function cancelCheckout(userId, id) {
-  // Unapproved orders use merchant-side capture only. Local cancellation and the capture claim share a user lock.
+async function closeUnpaid(sub, reason, {voided=false, adminId, note, noCaptureProof=false} = {}) {
+  return locked(sub.userId, async tx => {
+    const fresh = await tx.userSubscription.findUnique({ where: { id: sub.id }, include });
+    if (fresh?.status === 'CANCELLED' && unpaid(fresh.payment)) return fresh;
+    if (!fresh || fresh.status !== 'PENDING' || !unpaid(fresh.payment) ||
+        !reviewRecoverable(fresh) || fresh.payment?.paypalOrderId !== sub.payment?.paypalOrderId ||
+        fresh.checkoutRequestId !== sub.checkoutRequestId ||
+        (fresh.checkoutCaptureStartedAt && !voided) ||
+        (!fresh.payment && fresh.checkoutStartedAt) ||
+        (reason === 'ORDER_MISSING_NO_CAPTURE_ATTEMPT' && !trackedUncaptured(fresh)))
+      throw error(409, 'Checkout changed or payment may have started. Check its status before paying again.');
+    if (adminId && (!noCaptureProof || fresh.checkoutAmountMinor != null || fresh.checkoutReviewReason !== 'PAYPAL_ORDER_NOT_FOUND'))
+      throw error(409, 'This checkout requires a different reconciliation procedure.');
+    if (fresh.payment) await tx.payment.update({ where: { id: fresh.payment.id }, data: { status: 'failed' } });
+    return releaseCheckout(tx, fresh, reason, adminId || fresh.userId, note || null);
+  });
+}
+
+async function cancelCheckout(userId, id, expiration = false) {
   const sub = await prisma.userSubscription.findFirst({ where: { id, userId }, include });
-  if (!sub || sub.status !== 'PENDING') throw error(409, 'No pending checkout.');
-  if (sub.checkoutReviewReason || (sub.checkoutAmountMinor == null && !sub.payment)) throw error(409, REVIEW);
-  let safeOrder = false;
+  if (!sub) throw error(404, 'Checkout not found.');
+  if (sub.status === 'CANCELLED' && unpaid(sub.payment)) return sub;
+  if (sub.status !== 'PENDING' || !unpaid(sub.payment) || !reviewRecoverable(sub)) throw error(409, REVIEW);
   let voided = false;
   if (sub.payment) {
     ensureMode(sub);
-    const state = checkOrder(await readSavedOrder(sub, sub.payment), sub, sub.payment);
+    let order;
+    try { order = await provider.get(sub.payment.paypalOrderId); }
+    catch (e) {
+      if (e.providerStatus === 404 && trackedUncaptured(sub)) return closeUnpaid(sub, 'ORDER_MISSING_NO_CAPTURE_ATTEMPT');
+      if (e.providerStatus === 404) {
+        await flagReview(sub.id,'PAYPAL_ORDER_NOT_FOUND');
+        throw Object.assign(error(409,'This older order needs a payment-history check by support before it can be closed.'),{providerCode:'PAYPAL_ORDER_NOT_FOUND'});
+      }
+      throw e;
+    }
+    let state;
+    try { state = checkOrder(order, sub, sub.payment); }
+    catch { await flagReview(sub.id,'PROVIDER_ORDER_MISMATCH'); throw error(409,REVIEW); }
     voided = state.status === 'VOIDED' && !state.capture;
-    safeOrder = !state.capture && (sub.checkoutAmountMinor == null ? voided : ['VOIDED','CREATED','SAVED','PAYER_ACTION_REQUIRED'].includes(state.status));
-    if (!safeOrder) throw error(409, 'Existing PayPal order must be resolved before cancellation.');
-  } else if (sub.checkoutStartedAt) throw error(409, 'Order creation is still being reconciled.');
-  return locked(userId, async tx => {
-    const fresh = await tx.userSubscription.findUnique({ where: { id }, include });
-    if (!fresh || fresh.status !== 'PENDING' || fresh.checkoutReviewReason ||
-        (fresh.checkoutCaptureStartedAt && !voided) ||
-        (fresh.checkoutStartedAt && (!safeOrder || fresh.payment?.paypalOrderId !== sub.payment?.paypalOrderId)) ||
-        fresh.payment?.status === 'paid') throw error(409, 'Checkout changed. Check its status.');
-    if (fresh.payment) await tx.payment.update({ where: { id: fresh.payment.id }, data: { status: 'failed' } });
-    return releaseCheckout(tx, fresh);
+    if (!voided && (state.capture || !['CREATED','SAVED','PAYER_ACTION_REQUIRED'].includes(state.status) || sub.checkoutCaptureStartedAt))
+      throw Object.assign(error(409,'PayPal approval or payment is in progress. Check payment status before cancelling.'),{providerCode:'PAYMENT_IN_PROGRESS'});
+    // Legacy unapproved orders are cancellable after an authoritative provider lookup.
+    // The same lock used by capture prevents any later merchant capture.
+  } else if (sub.checkoutStartedAt || sub.checkoutAmountMinor == null) throw error(409, 'The older checkout is still being reconciled.');
+  return closeUnpaid(sub, expiration ? 'CHECKOUT_EXPIRED_UNPAID' : 'CUSTOMER_CANCELLED_UNPAID', {voided});
+}
+
+async function resolveLegacyCheckout(adminId, id, {confirmedNoCapture, note} = {}) {
+  if (confirmedNoCapture !== true || typeof note !== 'string' || note.trim().length < 20 || note.length > 1000)
+    throw error(400,'Confirm the merchant transaction-history check and provide a reconciliation note (20–1000 characters).');
+  const admin = await prisma.user.findUnique({where:{id:adminId}});
+  if (admin?.role !== 'ADMIN' || !admin.isActive) throw error(403,'Administrator access required.');
+  const sub = await prisma.userSubscription.findUnique({where:{id},include});
+  if (!sub || sub.status !== 'PENDING' || sub.checkoutAmountMinor != null || sub.checkoutReviewReason !== 'PAYPAL_ORDER_NOT_FOUND' ||
+      !sub.payment || !unpaid(sub.payment) || sub.checkoutCaptureStartedAt) throw error(409,'This checkout is not eligible for manual unpaid-order resolution.');
+  ensureMode(sub);
+  // A 404 alone is insufficient for historical orders. Require merchant-history evidence,
+  // and recheck the order immediately before taking the locked cancellation path.
+  try { await provider.get(sub.payment.paypalOrderId); }
+  catch(e) {
+    if(e.providerStatus !== 404) throw e;
+    return closeUnpaid(sub,'ADMIN_CONFIRMED_LEGACY_UNPAID',{adminId,note:note.trim(),noCaptureProof:true});
+  }
+  throw error(409,'PayPal can now locate the order. Use verification or normal cancellation instead.');
+}
+
+async function clearLookupReview(sub) {
+  if (!LOOKUP_REVIEW.includes(sub.checkoutReviewReason)) return;
+  await locked(sub.userId, async tx => {
+    await tx.userSubscription.updateMany({where:{id:sub.id,status:'PENDING',checkoutReviewReason:sub.checkoutReviewReason},data:{checkoutReviewReason:null,checkoutNextCheckAt:now()}});
   });
 }
 
@@ -222,6 +290,10 @@ async function finalize(orderId, actorUserId, actorRole) {
   let state;
   try { state = checkOrder(order, sub, payment); }
   catch (e) { await flagReview(sub.id, 'PROVIDER_ORDER_MISMATCH'); throw error(409, REVIEW); }
+  if (sub.status === 'PENDING' && LOOKUP_REVIEW.includes(sub.checkoutReviewReason)) {
+    await clearLookupReview(sub);
+    sub.checkoutReviewReason = null;
+  }
   if (state.status === 'APPROVED' && !state.capture) {
     if (sub.status !== 'PENDING' || sub.checkoutReviewReason) throw error(409, REVIEW);
     // Never retry an uncertain capture past PayPal's idempotency retention safety window.
@@ -251,8 +323,9 @@ async function finalize(orderId, actorUserId, actorRole) {
     if (!result) throw error(409, REVIEW);
     return result;
   }
+  if (sub.status === 'CANCELLED' && !state.capture && unpaid(payment)) throw closedError();
   if (state.status === 'VOIDED' && !state.capture && sub.status === 'PENDING') {
-    await cancelCheckout(sub.userId, sub.id);
+    await closeUnpaid(sub, 'PAYPAL_ORDER_VOIDED', {voided:true});
     throw Object.assign(error(409, 'The previous order is voided. You can start a new checkout.'), { providerCode: 'PAYPAL_ORDER_VOIDED' });
   }
   if (['REFUNDED','PARTIALLY_REFUNDED','DECLINED','FAILED'].includes(state.capture?.status)) {
@@ -269,18 +342,24 @@ async function createOrder(userId, id, options = {}) {
   const order = await readSavedOrder(sub, payment);
   let state;
   try { state = checkOrder(order, sub, payment); } catch { await flagReview(sub.id, 'PROVIDER_ORDER_MISMATCH'); throw error(409, REVIEW); }
-  if (state.approvalUrl && ['CREATED','SAVED','PAYER_ACTION_REQUIRED'].includes(state.status))
+  if (state.status === 'VOIDED' && !state.capture) {
+    await closeUnpaid(sub,'PAYPAL_ORDER_VOIDED',{voided:true}); throw closedError();
+  }
+  if (state.approvalUrl && ['CREATED','SAVED','PAYER_ACTION_REQUIRED'].includes(state.status) && !state.capture && !sub.checkoutCaptureStartedAt) {
+    await clearLookupReview(sub);
+    const fresh = await prisma.userSubscription.findUnique({where:{id:sub.id},include});
+    if (fresh?.status !== 'PENDING' || fresh.checkoutReviewReason || fresh.checkoutCaptureStartedAt) throw error(409,'Checkout changed. Check its status.');
     return { orderId: payment.paypalOrderId, amount: payment.amount, currency: payment.currency, paymentId: payment.id, approvalUrl: state.approvalUrl, mode: getPayPalMode() };
+  }
   // Never create another order when the prior order is approved, captured, or unknown.
   return { orderId: payment.paypalOrderId, amount: payment.amount, currency: payment.currency, paymentId: payment.id, needsVerification: true, mode: getPayPalMode() };
 }
 
-async function expireUnstarted(id, userId) {
-  return locked(userId, async tx => {
-    const sub = await tx.userSubscription.findUnique({ where: { id }, include });
-    if (sub?.status === 'PENDING' && sub.checkoutAmountMinor != null && !sub.checkoutStartedAt && !sub.payment &&
-        !sub.checkoutReviewReason && Date.now() - sub.createdAt.getTime() >= 24 * 3600000)
-      await releaseCheckout(tx, sub);
-  });
+async function expireCheckout(id, userId) {
+  const sub = await prisma.userSubscription.findFirst({where:{id,userId},include});
+  if (!sub || sub.status !== 'PENDING' || Date.now()-sub.createdAt.getTime() < CHECKOUT_TTL_MS || !unpaid(sub.payment) ||
+      !reviewRecoverable(sub) || (!sub.payment && (sub.checkoutStartedAt || sub.checkoutAmountMinor == null))) return;
+  try { await cancelCheckout(userId,id,true); }
+  catch(e) { if (e.status !== 409 && e.status !== 503) console.warn('[checkout-expiry]',e.code||e.name); }
 }
-module.exports = { locked, startCheckout, checkoutResponse, currentCheckout, cancelCheckout, ensureOrder, createOrder, finalize, flagReview, expireUnstarted };
+module.exports = { locked, startCheckout, checkoutResponse, currentCheckout, cancelCheckout, ensureOrder, createOrder, finalize, flagReview, expireCheckout, expireUnstarted:expireCheckout, resolveLegacyCheckout };

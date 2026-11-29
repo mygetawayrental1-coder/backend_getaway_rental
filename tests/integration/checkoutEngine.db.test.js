@@ -208,8 +208,9 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
     }
   });
 
-  test('missing PayPal order is routed to review without cancelling or recapturing', async () => {
+  test('legacy missing PayPal order is routed to review without cancelling or recapturing', async () => {
     const {u,sub,order}=await checkout();
+    await prisma.userSubscription.update({where:{id:sub.id},data:{checkoutAmountMinor:null,checkoutMode:null,checkoutStartedAt:null,checkoutRequestId:null}});
     provider.get.mockRejectedValueOnce(Object.assign(new Error('Not found'),{providerStatus:404}));
     await expect(engine.createOrder(u.id,sub.id,{})).rejects.toMatchObject({status:409,providerCode:'PAYPAL_ORDER_NOT_FOUND'});
     const saved=await prisma.userSubscription.findUnique({where:{id:sub.id}});
@@ -271,6 +272,53 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
     expect(repeatedVerify.status).toBe(200);
     expect(provider.capture).toHaveBeenCalledTimes(1);
     expect((await request(app).get('/payments/checkout').set(headers)).body.data).toBeNull();
+  });
+
+  test('V2 missing order with no capture attempt closes and permits another purchase',async()=>{
+    const {u,sub,order}=await checkout();
+    provider.get.mockRejectedValueOnce(Object.assign(new Error('Not found'),{providerStatus:404}));
+    await expect(engine.createOrder(u.id,sub.id,{})).rejects.toMatchObject({providerCode:'CHECKOUT_CLOSED'});
+    expect(await engine.currentCheckout(u.id)).toBeNull();
+    expect((await prisma.payment.findUnique({where:{subscriptionId:sub.id}})).paypalOrderId).toBe(order.orderId);
+    const next=await engine.startCheckout(u.id,{planId:(await plan()).id});
+    expect(next.id).not.toBe(sub.id);
+    orders.get(order.orderId).status='APPROVED';
+    await expect(engine.finalize(order.orderId,u.id,'END_USER')).rejects.toMatchObject({status:409});
+    expect(provider.capture).not.toHaveBeenCalled();
+  });
+  test('missing order with capture marker remains blocked',async()=>{
+    const {u,sub,order}=await checkout();
+    await prisma.userSubscription.update({where:{id:sub.id},data:{checkoutCaptureStartedAt:new Date()}});
+    provider.get.mockRejectedValueOnce(Object.assign(new Error('Not found'),{providerStatus:404}));
+    await expect(engine.finalize(order.orderId,u.id,'END_USER')).rejects.toMatchObject({providerCode:'PAYPAL_ORDER_NOT_FOUND'});
+    expect((await engine.currentCheckout(u.id)).checkoutReviewReason).toBe('PAYPAL_ORDER_NOT_FOUND');
+    provider.get.mockRejectedValueOnce(Object.assign(new Error('Not found'),{providerStatus:404}));
+    await expect(engine.cancelCheckout(u.id,sub.id)).rejects.toMatchObject({status:409});
+  });
+  test('old unpaid V2 checkout expires and returns coupon capacity',async()=>{
+    const u=await user(),p=await plan(),c=await coupon(p.id);
+    const sub=await engine.startCheckout(u.id,{planId:p.id,couponId:c.id});
+    await engine.createOrder(u.id,sub.id,{});
+    await prisma.userSubscription.update({where:{id:sub.id},data:{createdAt:new Date(Date.now()-25*3600000)}});
+    await engine.expireCheckout(sub.id,u.id);
+    expect(await engine.currentCheckout(u.id)).toBeNull();
+    expect((await prisma.coupon.findUnique({where:{id:c.id}})).usedCount).toBe(0);
+    expect((await prisma.userSubscription.findUnique({where:{id:sub.id}})).checkoutResolution).toBe('CHECKOUT_EXPIRED_UNPAID');
+  });
+  test('legacy 404 admin resolution requires evidence and retains original order',async()=>{
+    const {u,sub,order}=await checkout(), a=await user();
+    await prisma.user.update({where:{id:a.id},data:{role:'ADMIN'}});
+    await prisma.userSubscription.update({where:{id:sub.id},data:{checkoutAmountMinor:null,checkoutMode:null,checkoutStartedAt:null,checkoutRequestId:null,checkoutReviewReason:'PAYPAL_ORDER_NOT_FOUND'}});
+    const evidence={confirmedNoCapture:true,note:'Merchant transaction history checked for this exact order; no capture.'};
+    await expect(engine.resolveLegacyCheckout(u.id,sub.id,evidence)).rejects.toMatchObject({status:403});
+    await expect(engine.resolveLegacyCheckout(a.id,sub.id,{confirmedNoCapture:false,note:evidence.note})).rejects.toMatchObject({status:400});
+    await expect(engine.resolveLegacyCheckout(a.id,sub.id,evidence)).rejects.toMatchObject({status:409});
+    provider.get.mockRejectedValueOnce(Object.assign(new Error('Not found'),{providerStatus:404}));
+    await engine.resolveLegacyCheckout(a.id,sub.id,evidence);
+    expect(await engine.currentCheckout(u.id)).toBeNull();
+    const closed=await prisma.userSubscription.findUnique({where:{id:sub.id}});
+    expect(closed).toMatchObject({status:'CANCELLED',checkoutResolvedBy:a.id,checkoutResolutionNote:evidence.note});
+    expect((await prisma.payment.findUnique({where:{subscriptionId:sub.id}})).paypalOrderId).toBe(order.orderId);
   });
 
 });

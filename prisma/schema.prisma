@@ -510,6 +510,10 @@ model UserSubscription {
   checkoutReviewReason String?
   checkoutNextCheckAt DateTime?
   checkoutAttempts Int @default(0)
+  checkoutResolvedAt DateTime?
+  checkoutResolution String?
+  checkoutResolvedBy String?
+  checkoutResolutionNote String?
   @@index([status, checkoutNextCheckAt])
 
   @@index([userId])

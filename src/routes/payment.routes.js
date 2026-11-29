@@ -11,6 +11,7 @@ router.get('/history', authenticate, paymentController.getPaymentHistory);
 router.get('/checkout', authenticate, paymentController.getCheckout);
 router.post('/checkout/:id/cancel', authenticate, paymentController.cancelCheckout);
 router.get('/admin/checkouts', authenticate, isAdmin, paymentController.adminCheckouts);
+router.post('/admin/checkouts/:id/resolve-unpaid', authenticate, isAdmin, paymentController.adminResolveCheckout);
 router.get('/:id', authenticate, paymentController.getPaymentById);
 
 module.exports = router;
