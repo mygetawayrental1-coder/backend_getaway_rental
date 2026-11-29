@@ -53,6 +53,8 @@ async function startCheckout(userId, { planId, couponId, couponCode, code, expec
     const replacing=billing.enabled() && billingAction==='REPLACE';
     if (existing && (!replacing || existing.id!==sourceSubscriptionId)) throw error(409, 'You already have an active subscription. Review a plan change first.');
     if(replacing && !existing)throw error(409,'The original plan changed. Refresh pricing.');
+    const unresolved = await tx.userSubscription.findFirst({ where: { userId, checkoutReviewReason: { not: null } } });
+    if (unresolved) throw error(409, REVIEW);
     const pending = await tx.userSubscription.findFirst({ where: { userId, status: 'PENDING' }, include });
     const couponInput = String(couponCode || code || '').trim();
     if (pending) {
@@ -61,9 +63,7 @@ async function startCheckout(userId, { planId, couponId, couponCode, code, expec
         pending.coupon?.code.toUpperCase() === couponInput.toUpperCase() : !pending.couponId)) return pending;
       throw error(409, 'Resume or safely cancel the existing checkout before changing plans.');
     }
-    // Do not permit another charge when a previously captured, unfulfilled payment exists.
-    const unresolved = await tx.userSubscription.findFirst({ where: { userId, checkoutReviewReason: { not: null } } });
-    if (unresolved) throw error(409, REVIEW);
+    // All unresolved financial records were checked before pending checkout reuse.
     const plan = await tx.subscriptionPlan.findUnique({ where: { id: planId } });
     if (!plan || plan.status !== 'Active') throw error(404, 'This plan is no longer available.');
     let coupon = null;
@@ -122,7 +122,7 @@ function checkoutResponse(sub) {
     canCancelWithoutOrder: sub.status === 'PENDING' && !sub.checkoutStartedAt && !sub.payment && sub.checkoutAmountMinor != null && !sub.checkoutReviewReason };
 }
 async function currentCheckout(userId) {
-  return prisma.userSubscription.findFirst({ where: { userId, OR: [{ status: 'PENDING' }, { checkoutReviewReason: { not: null } }] }, orderBy: { createdAt: 'desc' }, include });
+  return (await prisma.userSubscription.findFirst({where:{userId,checkoutReviewReason:{not:null}},orderBy:{createdAt:'desc'},include}))||prisma.userSubscription.findFirst({where:{userId,status:'PENDING'},orderBy:{createdAt:'desc'},include});
 }
 
 function returnUrls(sub, options) {
@@ -293,7 +293,11 @@ async function activate(sub, payment, capture) {
     const user = await tx.user.findUnique({ where: { id: sub.userId } });
     if (!current || !current.payment || current.payment.id !== payment.id) throw error(409, REVIEW);
     const other = await tx.userSubscription.findFirst({ where: { userId: sub.userId, status: 'ACTIVE', id: { not: sub.id } } });
-    if (current.payment.status === 'refunded') throw error(409, REVIEW);
+    if (current.payment.status === 'refunded') throw Object.assign(error(409,'Payment refunded.'),{providerCode:'PAYMENT_REFUNDED'});
+    if(current.payment.status==='paid'&&current.payment.paypalPaymentId===capture.id&&!current.checkoutReviewReason){
+      if(billing.isCurrent(current))return current.payment;
+      if(['CANCELLED','EXPIRED'].includes(current.status)||current.status==='ACTIVE')throw Object.assign(error(409,'This payment was already processed.'),{providerCode:'PAYMENT_ALREADY_SETTLED'});
+    }
     const validReplacement=current.billingReplacesId && other?.id===current.billingReplacesId;
     const previous=current.billingReplacesId ? await tx.userSubscription.findUnique({where:{id:current.billingReplacesId}}) : null;
     const invalidReplacement=current.billingReplacesId && (!previous || previous.userId!==current.userId || !['ACTIVE','EXPIRED'].includes(previous.status) || (other&&!validReplacement));
@@ -324,7 +328,7 @@ async function finalize(orderId, actorUserId, actorRole) {
   if (actorUserId && actorRole !== 'ADMIN' && payment.userId !== actorUserId) throw error(404, 'Payment not found.');
   const sub = payment.subscription;
   ensureMode(sub);
-  if (payment.status === 'refunded') throw error(409, 'Payment refunded.');
+  if (payment.status === 'refunded') throw Object.assign(error(409, 'Payment refunded.'),{providerCode:'PAYMENT_REFUNDED'});
   if (payment.status === 'paid' && billing.isCurrent(sub) && !sub.checkoutReviewReason) return payment;
   if (payment.status === 'paid' && (['CANCELLED','EXPIRED'].includes(sub.status)||(sub.status==='ACTIVE'&&!billing.isCurrent(sub))) && !sub.checkoutReviewReason) throw Object.assign(error(409, 'This payment was already processed. Its original subscription is no longer active.'),{providerCode:'PAYMENT_ALREADY_SETTLED'});
   let order = await readSavedOrder(sub, payment);
@@ -348,6 +352,8 @@ async function finalize(orderId, actorUserId, actorRole) {
       const fresh = await tx.userSubscription.findUnique({ where: { id: sub.id }, include });
       const user = await tx.user.findUnique({ where: { id: sub.userId } });
       const other = await tx.userSubscription.findFirst({ where: { userId: sub.userId, status: 'ACTIVE' } });
+      const unresolved=await tx.userSubscription.findFirst({where:{userId:sub.userId,id:{not:sub.id},checkoutReviewReason:{not:null}}});
+      if(unresolved)throw error(409,REVIEW);
       const source=fresh?.billingReplacesId ? await tx.userSubscription.findUnique({where:{id:fresh.billingReplacesId}}):null;
       const replacementValid=fresh?.billingReplacesId && source?.userId===sub.userId && ['ACTIVE','EXPIRED'].includes(source.status) && (!other || other.id===source.id);
       if (!fresh || fresh.status !== 'PENDING' || fresh.checkoutReviewReason || !user?.isActive || user.role === 'ADMIN' || (other&&!replacementValid) || (fresh.billingReplacesId&&!replacementValid))
@@ -378,6 +384,45 @@ async function finalize(orderId, actorUserId, actorRole) {
   throw Object.assign(error(409, 'Payment has not been confirmed. Resume the saved checkout if you have not yet paid.'), { providerCode: 'PAYMENT_NOT_CONFIRMED' });
 }
 
+// Reconcile externally initiated refunds without ever calling a capture or refund endpoint.
+async function reconcileRefund(orderId,eventType){
+  const payment=await prisma.payment.findUnique({where:{paypalOrderId:orderId},include:{subscription:{include}}});
+  if(!payment?.subscription||payment.type!=='subscription')throw error(404,'Payment not found.');
+  const sub=payment.subscription;
+  ensureMode(sub);
+  const remote=await provider.get(orderId);
+  const state=checkOrder(remote,sub,payment);
+  if(!state.capture)throw error(409,'Capture reference not yet available.');
+  const capture=state.capture;
+  if(payment.paypalPaymentId&&payment.paypalPaymentId!==capture.id)throw error(409,'Capture identity mismatch.');
+  const full=capture.status==='REFUNDED';
+  const partial=capture.status==='PARTIALLY_REFUNDED';
+  const reversed=eventType==='PAYMENT.CAPTURE.REVERSED';
+  if(!full&&!partial&&!reversed)throw error(409,'Refund not yet confirmed by PayPal.');
+  return locked(sub.userId,async tx=>{
+    const fresh=await tx.userSubscription.findUnique({where:{id:sub.id},include});
+    if(!fresh?.payment||fresh.payment.id!==payment.id||(fresh.payment.paypalPaymentId&&fresh.payment.paypalPaymentId!==capture.id))throw error(409,REVIEW);
+    if(fresh.payment.status==='refunded')return {status:'refunded'};
+    if(!full){
+      await tx.userSubscription.update({where:{id:sub.id},data:{checkoutReviewReason:partial?'PAYMENT_PARTIALLY_REFUNDED':'PAYMENT_REVERSAL_REVIEW',checkoutNextCheckAt:null}});
+      return {status:'review'};
+    }
+    await tx.payment.update({where:{id:payment.id},data:{status:'refunded',paypalPaymentId:capture.id}});
+    // A refund of a previous term may invalidate credit carried into a newer term;
+    // never revoke unrelated paid access without a separate reconciliation.
+    const successor=await tx.userSubscription.findFirst({where:{userId:sub.userId,billingReplacesId:sub.id,billingCreditMinor:{gt:0}}});
+    if(fresh.checkoutCouponReserved&&fresh.couponId)await tx.coupon.updateMany({where:{id:fresh.couponId,usedCount:{gt:0}},data:{usedCount:{decrement:1}}});
+    await tx.userSubscription.update({where:{id:sub.id},data:{
+      ...(['ACTIVE','PENDING'].includes(fresh.status)?{status:'CANCELLED',billingEndedReason:'PAYMENT_REFUNDED'}:{}),
+      checkoutCouponReserved:false,checkoutReviewReason:successor?'REFUNDED_REPLACEMENT_CREDIT':null,checkoutNextCheckAt:null,
+      checkoutResolvedAt:now(),checkoutResolution:'PROVIDER_CONFIRMED_REFUND'
+    }});
+    const active=await tx.userSubscription.findFirst({where:{userId:sub.userId,...billing.activeWhere()}});
+    await tx.user.updateMany({where:{id:sub.userId,role:{not:'ADMIN'}},data:{role:active?'OWNER':'END_USER'}});
+    return {status:'refunded'};
+  });
+}
+
 async function createOrder(userId, id, options = {}) {
   if (typeof id !== 'string' || !id) throw error(400, 'Checkout reference required.');
   const sub = await prepareOrder(userId, id, options);
@@ -405,4 +450,4 @@ async function expireCheckout(id, userId) {
   try { await cancelCheckout(userId,id,true); }
   catch(e) { if (e.status !== 409 && e.status !== 503) console.warn('[checkout-expiry]',e.code||e.name); }
 }
-module.exports = { locked, startCheckout, checkoutResponse, currentCheckout, cancelCheckout, ensureOrder, createOrder, finalize, flagReview, expireCheckout, expireUnstarted:expireCheckout, resolveLegacyCheckout };
+module.exports = { locked, startCheckout, checkoutResponse, currentCheckout, cancelCheckout, ensureOrder, createOrder, finalize, flagReview, expireCheckout, expireUnstarted:expireCheckout, resolveLegacyCheckout,reconcileRefund };

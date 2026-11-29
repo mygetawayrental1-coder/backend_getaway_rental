@@ -139,6 +139,14 @@ const getPaymentById = async (req, res) => {
   }
 };
 
+const adminPaymentEvents=async(req,res)=>{
+  try{
+    const pagination=getPagination(req.query.page,req.query.limit,{maxLimit:100});
+    const where={mode:getPayPalMode(),processedAt:null};
+    const [rows,total]=await Promise.all([prisma.payPalWebhookEvent.findMany({where,skip:pagination.skip,take:pagination.take,orderBy:[{attempts:'desc'},{createdAt:'asc'}]}),prisma.payPalWebhookEvent.count({where})]);
+    return res.json({success:true,...formatPaginatedResponse(rows,total,pagination.page,pagination.limit)});
+  }catch(e){return fail(res,e);}
+};
 const getPayPalStatus = async (_req, res) => {
   res.json({
     success: true,
@@ -151,7 +159,7 @@ module.exports = {
   verifyPayment,
   getPaymentHistory,
   getPaymentById,
-  getPayPalStatus,
+  getPayPalStatus,adminPaymentEvents,
   finalizePayPalOrder,
   createPayPalOrderForSubscription,
   getCheckout,

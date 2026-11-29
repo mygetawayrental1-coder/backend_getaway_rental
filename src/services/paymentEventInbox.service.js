@@ -1,0 +1,93 @@
+const prisma=require('../config/database');
+const engine=require('./checkoutEngine.service');
+const provider=require('./paypalOrders.service');
+const recurring=require('./recurringBilling.service');
+const {getPayPalMode}=require('../config/paypal');
+const {error}=require('./checkoutPolicy');
+const events=new Set(['CHECKOUT.ORDER.APPROVED','PAYMENT.CAPTURE.COMPLETED','PAYMENT.CAPTURE.PENDING','PAYMENT.CAPTURE.DENIED','PAYMENT.CAPTURE.REFUNDED','PAYMENT.CAPTURE.REVERSED']);
+const refundEvent=t=>['PAYMENT.CAPTURE.REFUNDED','PAYMENT.CAPTURE.REVERSED'].includes(t);
+const safeId=v=>typeof v==='string'&&/^[A-Za-z0-9_-]{1,150}$/.test(v)?v:null;
+// Parse only the identifier from a provider link. Never request a URL supplied by an event.
+function linkId(resource,kind){
+  for(const item of resource?.links||[]){
+    try{
+      const u=new URL(item.href);
+      if(u.protocol!=='https:'||u.username||u.password||u.port||!['api.paypal.com','api-m.paypal.com','api.sandbox.paypal.com','api-m.sandbox.paypal.com'].includes(u.hostname))continue;
+      const prefix=kind==='order'?'/v2/checkout/orders/':'/v2/payments/captures/';
+      if(u.pathname.startsWith(prefix)){const id=safeId(u.pathname.slice(prefix.length));if(id)return id;}
+    }catch{}
+  }
+  return null;
+}
+async function reference(type,resource){
+  if(recurring.isRecurringEvent(type)){
+    const saleId=type.startsWith('PAYMENT.SALE.')?safeId(type==='PAYMENT.SALE.COMPLETED'?resource.id:resource.sale_id||resource.id):null;
+    const known=saleId?await prisma.recurringSale.findUnique({where:{id:saleId},include:{agreement:true}}):null;
+    return {orderId:safeId(type.startsWith('BILLING.SUBSCRIPTION.')?resource.id:resource.billing_agreement_id||known?.agreement.providerId)||('unresolved:'+ (saleId||safeId(resource.id)||'unknown')),recurringSaleId:saleId};
+  }
+  const related=resource.supplementary_data?.related_ids||{};
+  const order=safeId(related.order_id)||linkId(resource,'order')||(type==='CHECKOUT.ORDER.APPROVED'?safeId(resource.id):null);
+  if(order)return {orderId:order,recurringSaleId:null};
+  const capture=safeId(related.capture_id)||linkId(resource,'capture')||(!refundEvent(type)||type==='PAYMENT.CAPTURE.REVERSED'?safeId(resource.id):null);
+  return {orderId:capture?'capture:'+capture:refundEvent(type)&&safeId(resource.id)?'refund:'+resource.id:'unresolved:'+(safeId(resource.id)||'unknown'),recurringSaleId:null};
+}
+async function resolveOrder(ref){
+  if(!ref.includes(':'))return ref;
+  let capture=ref.startsWith('capture:')?safeId(ref.slice(8)):null;
+  if(ref.startsWith('refund:')){
+    const refund=await provider.call('/v2/payments/refunds/'+encodeURIComponent(ref.slice(7)));
+    capture=safeId(refund?.supplementary_data?.related_ids?.capture_id)||linkId(refund,'capture');
+  }
+  if(!capture)throw error(409,'Unresolved webhook reference.');
+  const rows=await prisma.payment.findMany({where:{paypalPaymentId:capture,type:'subscription'},select:{paypalOrderId:true},take:2});
+  if(rows.length===1)return rows[0].paypalOrderId;
+  if(rows.length>1)throw error(409,'Ambiguous capture reference.');
+  const remote=await provider.call('/v2/payments/captures/'+encodeURIComponent(capture));
+  const order=safeId(remote?.supplementary_data?.related_ids?.order_id)||linkId(remote,'order');
+  if(!order)throw error(409,'Unresolved capture reference.');
+  return order;
+}
+async function processEvent(event){
+  if(event.processedAt||event.mode!==getPayPalMode())return false;
+  const now=new Date();
+  if(event.nextAttemptAt>now)return false;
+  const next=new Date(now.getTime()+Math.min(3600000,60000*2**Math.min(event.attempts,6)));
+  // A lease prevents simultaneous delivery and worker processing of the same event.
+  const claimed=await prisma.payPalWebhookEvent.updateMany({where:{id:event.id,processedAt:null,nextAttemptAt:event.nextAttemptAt},data:{nextAttemptAt:next,attempts:{increment:1}}});
+  if(!claimed.count)return false;
+  try{
+    if(recurring.isRecurringEvent(event.eventType))await recurring.reconcileEvent(event.orderId,event.recurringSaleId,event.eventType);
+    else{
+      const order=await resolveOrder(event.orderId);
+      if(refundEvent(event.eventType))await engine.reconcileRefund(order,event.eventType);
+      else{
+        try{await engine.finalize(order)}
+        catch(e){
+          const terminal=e.providerCode==='PAYMENT_ALREADY_SETTLED'||e.providerCode==='PAYMENT_REFUNDED'||(event.eventType==='CHECKOUT.ORDER.APPROVED'&&['CHECKOUT_CLOSED','PAYPAL_ORDER_VOIDED'].includes(e.providerCode));
+          if(!terminal)throw e;
+        }
+      }
+    }
+    await prisma.payPalWebhookEvent.updateMany({where:{id:event.id,processedAt:null},data:{processedAt:new Date(),lastErrorCode:null}});
+    return true;
+  }catch(e){
+    const code=typeof e.providerCode==='string'&&/^[A-Z0-9_]{1,80}$/.test(e.providerCode)?e.providerCode:'RETRY_'+(Number.isInteger(e.status)?e.status:'UNKNOWN');
+    await prisma.payPalWebhookEvent.updateMany({where:{id:event.id,processedAt:null,nextAttemptAt:next},data:{lastErrorCode:code}});
+    return false;
+  }
+}
+async function ingest(event){
+  const type=event.event_type||event.eventType;
+  if(!events.has(type)&&!recurring.isRecurringEvent(type))return {ignored:true};
+  if(!safeId(event.id))throw error(400,'Event ID required.');
+  const ref=await reference(type,event.resource||{});
+  const record=await prisma.payPalWebhookEvent.upsert({where:{id:event.id},update:{},create:{id:event.id,mode:getPayPalMode(),eventType:type,...ref}});
+  if(record.mode!==getPayPalMode()||record.eventType!==type||record.orderId!==ref.orderId||record.recurringSaleId!==ref.recurringSaleId)throw error(409,'Event identity conflict.');
+  if(record.processedAt)return {duplicate:true};
+  return {queued:true};
+}
+async function drain(){
+  const rows=await prisma.payPalWebhookEvent.findMany({where:{mode:getPayPalMode(),processedAt:null,nextAttemptAt:{lte:new Date()}},take:20,orderBy:[{nextAttemptAt:'asc'},{createdAt:'asc'}]});
+  for(const event of rows)await processEvent(event);
+}
+module.exports={ingest,processEvent,drain,reference,resolveOrder};
