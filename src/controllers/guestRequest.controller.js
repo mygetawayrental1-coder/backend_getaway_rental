@@ -354,7 +354,9 @@ const createGuestRequest = async (req, res) => {
                       .trim()
                 : baseMessage || null;
 
-        const guestRequest = await prisma.guestRequest.create({
+        const createRequest=async tx=>{
+            await entitlement.assertNewBooking(property.id,tx);
+            return tx.guestRequest.create({
             data: {
                 propertyId: property.id,
                 fullName: guestName,
@@ -380,6 +382,8 @@ const createGuestRequest = async (req, res) => {
             },
         });
 
+        };
+        const guestRequest=entitlement.enabled()?await require('../services/checkoutEngine.service').locked(property.owner.id,createRequest):await createRequest(prisma);
         const mailData = emailPayload(guestRequest, property, quote, customFieldLabels);
 
         // Await both emails (in parallel) before responding — fire-and-forget after res.json()

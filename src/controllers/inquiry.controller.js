@@ -39,7 +39,7 @@ const createInquiry = async (req, res) => {
         const property = await prisma.property.findFirst({
             where: entitlement.publicWhere({OR:[{id:propertyId},{propertyId}]},'bookingManagement'),
             include: {
-                owner: { select: { email: true } },
+                owner: { select: { email: true, id:true } },
             },
         });
 
@@ -54,7 +54,9 @@ const createInquiry = async (req, res) => {
         const nights = calculateNights(checkin, checkout);
         const totalAmount = nights ? nights * property.nightlyRate : null;
 
-        const inquiry = await prisma.inquiry.create({
+        const createInquiryRow=async tx=>{
+            await entitlement.assertNewBooking(property.id,tx);
+            return tx.inquiry.create({
             data: {
                 fullName,
                 email,
@@ -78,6 +80,8 @@ const createInquiry = async (req, res) => {
             },
         });
 
+        };
+        const inquiry=entitlement.enabled()?await require('../services/checkoutEngine.service').locked(property.ownerId,createInquiryRow):await createInquiryRow(prisma);
         // Send notification to owner
         try {
             await sendInquiryNotification(property.owner.email, {
@@ -299,10 +303,11 @@ const acceptInquiry = async (req, res) => {
             });
         }
 
-        const updated = await prisma.inquiry.update({
-            where: { id: inquiry.id },
-            data: { status: 'ACCEPTED' },
-        });
+        const accept=async tx=>{
+            if(req.user.role!=='ADMIN')await entitlement.assertNewBooking(inquiry.propertyId,tx);
+            return tx.inquiry.update({where:{id:inquiry.id},data:{status:'ACCEPTED'}});
+        };
+        const updated=entitlement.enabled()?await require('../services/checkoutEngine.service').locked(inquiry.property.ownerId,accept):await accept(prisma);
 
         try {
             if (updated.checkin && updated.checkout && updated.propertyId) {
