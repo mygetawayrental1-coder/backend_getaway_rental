@@ -89,11 +89,12 @@ const guestRequestLimiter = makeLimiter({
 
 /**
  * Payment limiter — applied to /payments/* routes.
- * 20 requests per IP per 15 minutes — added layer on top of PayPal protections.
+ * 20 payment writes per IP per 15 minutes. Authenticated read requests use the global limiter.
  */
 const paymentLimiter = makeLimiter({
     windowMs: 15 * 60 * 1000,
     max: 20,
+    skip: req => req.method === 'GET' || req.method === 'OPTIONS',
     message: 'Too many payment requests. Please wait before trying again.',
 });
 

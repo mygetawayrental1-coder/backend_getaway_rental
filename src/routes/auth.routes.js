@@ -5,6 +5,7 @@ const router = express.Router();
 const authLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     max: 120,
+    skip: req => req.method === 'GET' && req.path === '/me',
     standardHeaders: true,
     legacyHeaders: false,
 });

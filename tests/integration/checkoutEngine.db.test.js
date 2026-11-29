@@ -1,4 +1,10 @@
 const { randomUUID } = require('node:crypto');
+const request = require('supertest');
+// Only the external identity boundary is simulated. HTTP routes, middleware, Prisma and engine run normally.
+jest.mock('../../src/services/authResolve.service', () => ({
+  getUserFromBearerToken: async token => require('../../src/config/database').user.findUnique({where:{id:token}}),
+  getUserFromBearerTokenOptional: async token => require('../../src/config/database').user.findUnique({where:{id:token}}),
+}));
 
 jest.mock('../../src/config/paypal', () => ({
   getPayPalMode: () => 'sandbox',
@@ -227,6 +233,44 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
     provider.get.mockRejectedValueOnce(Object.assign(new Error('Unavailable'),{providerStatus:503,status:503}));
     await expect(engine.createOrder(u.id,sub.id,{})).rejects.toMatchObject({status:503});
     expect((await prisma.userSubscription.findUnique({where:{id:sub.id}})).checkoutReviewReason).toBeNull();
+  });
+
+  test('HTTP purchase workflow: quote, save, create, verify, owner access, repeat verify', async () => {
+    const express = require('express');
+    const app = express();
+    app.use(express.json());
+    app.use('/subscriptions', require('../../src/routes/subscription.routes'));
+    app.use('/payments', require('../../src/routes/payment.routes'));
+    app.get('/auth/me', require('../../src/middleware/auth').authenticate, require('../../src/controllers/auth.controller').getMe);
+    const u = await user(), p = await plan();
+    const headers = {Authorization:'Bearer '+u.id};
+    expect((await request(app).post('/payments/create-order').send({subscriptionId:'no-session'})).status).toBe(401);
+    const subscription = await request(app).post('/subscriptions').set(headers).send({planId:p.id,expectedAmountMinor:10000});
+    expect(subscription.status).toBe(201);
+    expect(subscription.body.needsPayment).toBe(true);
+    const id = subscription.body.data.id;
+    const saved = await request(app).get('/payments/checkout').set(headers);
+    expect(saved.body.data).toMatchObject({id,amount:100,status:'PENDING'});
+    const created = await request(app).post('/payments/create-order').set(headers).send({subscriptionId:id});
+    expect(created.status).toBe(200);
+    expect(created.body.data.approvalUrl).toMatch(/^https:\/\/www\.sandbox\.paypal\.com/);
+    const orderId = created.body.data.orderId;
+    const repeated = await request(app).post('/payments/create-order').set(headers).send({subscriptionId:id});
+    expect(repeated.body.data.orderId).toBe(orderId);
+    expect(orders.size).toBe(1);
+    const unapproved = await request(app).post('/payments/verify').set(headers).send({orderId});
+    expect(unapproved.body.code).toBe('PAYMENT_NOT_CONFIRMED');
+    orders.get(orderId).status='APPROVED';
+    const verified = await request(app).post('/payments/verify').set(headers).send({orderId});
+    expect(verified.status).toBe(200);
+    expect(verified.body.data).toMatchObject({status:'paid',subscriptionId:id});
+    const profile = await request(app).get('/auth/me').set(headers);
+    expect(profile.status).toBe(200);
+    expect(profile.body.data).toMatchObject({role:'OWNER',hasActiveSubscription:true,subscription:{id}});
+    const repeatedVerify=await request(app).post('/payments/verify').set(headers).send({orderId});
+    expect(repeatedVerify.status).toBe(200);
+    expect(provider.capture).toHaveBeenCalledTimes(1);
+    expect((await request(app).get('/payments/checkout').set(headers)).body.data).toBeNull();
   });
 
 });

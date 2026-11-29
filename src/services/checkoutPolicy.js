@@ -37,4 +37,10 @@ function checkOrder(order, sub, payment) {
     throw error(409, 'Capture amount or currency requires review.');
   return { status: order.status, capture, approvalUrl: approvalUrl(order) };
 }
-module.exports = { error, minor, quoteMinor, requestId, approvalUrl, checkOrder };
+function buildOrderPayload(sub, urls) {
+  return { intent: 'CAPTURE', purchase_units: [{ custom_id: sub.id,
+    description: ('MyGetawayRental — ' + (sub.checkoutPlanSnapshot?.name || sub.plan.name)).slice(0, 120),
+    amount: { currency_code: sub.checkoutCurrency, value: (sub.checkoutAmountMinor / 100).toFixed(2) } }],
+    application_context: { brand_name: 'MyGetawayRental', user_action: 'PAY_NOW', shipping_preference: 'NO_SHIPPING', ...urls } };
+}
+module.exports = { error, minor, quoteMinor, requestId, approvalUrl, checkOrder, buildOrderPayload };

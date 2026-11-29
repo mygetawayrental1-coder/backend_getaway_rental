@@ -1,7 +1,7 @@
 const prisma = require('../config/database');
 const { getPayPalMode, getWebsiteBaseUrl, isPayPalConfigured } = require('../config/paypal');
 const provider = require('./paypalOrders.service');
-const { error, minor, quoteMinor, requestId, approvalUrl, checkOrder } = require('./checkoutPolicy');
+const { error, minor, quoteMinor, requestId, buildOrderPayload, checkOrder } = require('./checkoutPolicy');
 const include = { plan: true, coupon: true, payment: true };
 const REVIEW = 'Payment needs review. Do not make another payment.';
 const now = () => new Date();
@@ -115,13 +115,12 @@ async function prepareOrder(userId, subscriptionId, options) {
     if (!sub || sub.status !== 'PENDING') throw error(409, 'Checkout is not pending.');
     ensureMode(sub);
     if (sub.checkoutReviewReason) throw error(409, REVIEW);
+    const user = await tx.user.findUnique({where:{id:userId}});
+    if (!user?.isActive || user.role === 'ADMIN') throw error(403, 'An active customer account is required.');
     if (sub.payment) return sub;
     if (sub.checkoutAmountMinor == null || sub.checkoutAmountMinor <= 0) throw error(409, 'Legacy checkout requires review.');
     if (sub.checkoutRequestId) return sub;
-    const payload = { intent: 'CAPTURE', purchase_units: [{ custom_id: sub.id,
-      description: ('MyGetawayRental — ' + (sub.checkoutPlanSnapshot?.name || sub.plan.name)).slice(0, 120),
-      amount: { currency_code: sub.checkoutCurrency, value: (sub.checkoutAmountMinor / 100).toFixed(2) } }],
-      application_context: { brand_name: 'MyGetawayRental', user_action: 'PAY_NOW', shipping_preference: 'NO_SHIPPING', ...returnUrls(sub, options) } };
+    const payload = buildOrderPayload(sub, returnUrls(sub, options));
     return tx.userSubscription.update({ where: { id: sub.id }, data: {
       checkoutRequestId: requestId('order', sub.id), checkoutRequestBody: payload, checkoutStartedAt: now(), checkoutNextCheckAt: now()
     }, include });
@@ -254,13 +253,13 @@ async function finalize(orderId, actorUserId, actorRole) {
   }
   if (state.status === 'VOIDED' && !state.capture && sub.status === 'PENDING') {
     await cancelCheckout(sub.userId, sub.id);
-    throw error(409, 'The previous order is voided. You can start a new checkout.');
+    throw Object.assign(error(409, 'The previous order is voided. You can start a new checkout.'), { providerCode: 'PAYPAL_ORDER_VOIDED' });
   }
   if (['REFUNDED','PARTIALLY_REFUNDED','DECLINED','FAILED'].includes(state.capture?.status)) {
     await flagReview(sub.id, 'CAPTURE_' + state.capture.status);
     throw error(409, REVIEW);
   }
-  throw error(409, 'Payment has not been confirmed. Do not pay again.');
+  throw Object.assign(error(409, 'Payment has not been confirmed. Resume the saved checkout if you have not yet paid.'), { providerCode: 'PAYMENT_NOT_CONFIRMED' });
 }
 
 async function createOrder(userId, id, options = {}) {
