@@ -10,6 +10,15 @@ const LOOKUP_REVIEW = ['PAYPAL_ORDER_NOT_FOUND','PAYPAL_ORDER_ACCESS_DENIED'];
 const unpaid = p => !p || (['created','failed'].includes(p.status) && !p.paypalPaymentId);
 const trackedUncaptured = sub => sub.checkoutAmountMinor != null && sub.checkoutMode === getPayPalMode() && !!sub.checkoutRequestId && !!sub.checkoutStartedAt && !sub.checkoutCaptureStartedAt && unpaid(sub.payment);
 const reviewRecoverable = sub => !sub.checkoutReviewReason || LOOKUP_REVIEW.includes(sub.checkoutReviewReason);
+// Explicit, per-order allowance for historical test fixtures only. Never available in live mode.
+// This is a reset of a test checkout, not proof of an unpaid financial transaction.
+const sandboxResetEligible = sub => getPayPalMode() === 'sandbox' &&
+  process.env.PAYPAL_MODE === 'sandbox' && sub.status === 'PENDING' &&
+  sub.checkoutAmountMinor == null && (!sub.checkoutMode || sub.checkoutMode === 'sandbox') &&
+  sub.checkoutReviewReason === 'PAYPAL_ORDER_NOT_FOUND' && !!sub.payment &&
+  unpaid(sub.payment) && !sub.checkoutCaptureStartedAt &&
+  String(process.env.PAYPAL_SANDBOX_RESET_CHECKOUT_IDS || '').split(',').map(s=>s.trim())
+    .includes(sub.id+':'+sub.payment.paypalOrderId);
 const closedError = () => Object.assign(error(409, 'Your old checkout has been closed. You can choose a plan and start a new checkout.'), { providerCode:'CHECKOUT_CLOSED' });
 
 // A per-user database lock serializes checkout creation, activation and admin assignment.
@@ -83,6 +92,7 @@ function checkoutResponse(sub) {
     paymentStatus: sub.payment?.status || null, reviewRequired: !!sub.checkoutReviewReason,
     reviewReason: sub.checkoutReviewReason || null,
     expiresAt: new Date(sub.createdAt.getTime() + CHECKOUT_TTL_MS),
+    sandboxResetAvailable: sandboxResetEligible(sub),
     canResume: sub.status === 'PENDING' && reviewRecoverable(sub) && (sub.checkoutAmountMinor != null || !!sub.payment),
     canCancel: sub.status === 'PENDING' && unpaid(sub.payment) && reviewRecoverable(sub) && (!!sub.payment || (!sub.checkoutStartedAt && sub.checkoutAmountMinor != null)),
     canAdminClose: sub.status === 'PENDING' && unpaid(sub.payment) && !sub.checkoutCaptureStartedAt && sub.checkoutAmountMinor == null && sub.checkoutReviewReason === 'PAYPAL_ORDER_NOT_FOUND' && !!sub.payment,
@@ -186,11 +196,13 @@ async function closeUnpaid(sub, reason, {voided=false, adminId, note, noCaptureP
         fresh.checkoutRequestId !== sub.checkoutRequestId ||
         (fresh.checkoutCaptureStartedAt && !voided) ||
         (!fresh.payment && fresh.checkoutStartedAt) ||
-        (reason === 'ORDER_MISSING_NO_CAPTURE_ATTEMPT' && !trackedUncaptured(fresh)))
+        (reason === 'ORDER_MISSING_NO_CAPTURE_ATTEMPT' && !trackedUncaptured(fresh)) ||
+        (reason === 'SANDBOX_LEGACY_TEST_RESET' && !sandboxResetEligible(fresh)))
       throw error(409, 'Checkout changed or payment may have started. Check its status before paying again.');
     if (adminId && (!noCaptureProof || fresh.checkoutAmountMinor != null || fresh.checkoutReviewReason !== 'PAYPAL_ORDER_NOT_FOUND'))
       throw error(409, 'This checkout requires a different reconciliation procedure.');
-    if (fresh.payment) await tx.payment.update({ where: { id: fresh.payment.id }, data: { status: 'failed' } });
+    // Keep the original provider/local payment status for an unverified test reset.
+    if (fresh.payment && reason !== 'SANDBOX_LEGACY_TEST_RESET') await tx.payment.update({ where: { id: fresh.payment.id }, data: { status: 'failed' } });
     return releaseCheckout(tx, fresh, reason, adminId || fresh.userId, note || null);
   });
 }
@@ -207,6 +219,7 @@ async function cancelCheckout(userId, id, expiration = false) {
     try { order = await provider.get(sub.payment.paypalOrderId); }
     catch (e) {
       if (e.providerStatus === 404 && trackedUncaptured(sub)) return closeUnpaid(sub, 'ORDER_MISSING_NO_CAPTURE_ATTEMPT');
+      if (e.providerStatus === 404 && sandboxResetEligible(sub)) return closeUnpaid(sub,'SANDBOX_LEGACY_TEST_RESET',{note:'Explicitly allowlisted test checkout reset after Sandbox order lookup returned 404. Historical capture status not established; original payment record retained.'});
       if (e.providerStatus === 404) {
         await flagReview(sub.id,'PAYPAL_ORDER_NOT_FOUND');
         throw Object.assign(error(409,'This older order needs a payment-history check by support before it can be closed.'),{providerCode:'PAYPAL_ORDER_NOT_FOUND'});

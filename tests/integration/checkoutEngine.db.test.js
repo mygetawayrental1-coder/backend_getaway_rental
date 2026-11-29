@@ -321,4 +321,42 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
     expect((await prisma.payment.findUnique({where:{subscriptionId:sub.id}})).paypalOrderId).toBe(order.orderId);
   });
 
+  test('allowlisted sandbox legacy fixture can be reset and repurchased without erasing payment history',async()=>{
+    const {u,sub,order}=await checkout(), stranger=await user();
+    await prisma.userSubscription.update({where:{id:sub.id},data:{checkoutAmountMinor:null,checkoutMode:null,checkoutStartedAt:null,checkoutRequestId:null,checkoutReviewReason:'PAYPAL_ORDER_NOT_FOUND'}});
+    const prevMode=process.env.PAYPAL_MODE, prevIds=process.env.PAYPAL_SANDBOX_RESET_CHECKOUT_IDS;
+    try {
+      process.env.PAYPAL_MODE='sandbox';process.env.PAYPAL_SANDBOX_RESET_CHECKOUT_IDS=sub.id+':'+order.orderId;
+      expect(engine.checkoutResponse(await engine.currentCheckout(u.id)).sandboxResetAvailable).toBe(true);
+      await expect(engine.cancelCheckout(stranger.id,sub.id)).rejects.toMatchObject({status:404});
+      process.env.PAYPAL_MODE='live';
+      provider.get.mockRejectedValueOnce(Object.assign(new Error('Not found'),{providerStatus:404}));
+      await expect(engine.cancelCheckout(u.id,sub.id)).rejects.toMatchObject({status:409});
+      process.env.PAYPAL_MODE='sandbox';
+      process.env.PAYPAL_SANDBOX_RESET_CHECKOUT_IDS=sub.id+':wrong-order';
+      provider.get.mockRejectedValueOnce(Object.assign(new Error('Not found'),{providerStatus:404}));
+      await expect(engine.cancelCheckout(u.id,sub.id)).rejects.toMatchObject({status:409});
+      process.env.PAYPAL_SANDBOX_RESET_CHECKOUT_IDS=sub.id+':'+order.orderId;
+      await prisma.userSubscription.update({where:{id:sub.id},data:{checkoutCaptureStartedAt:new Date()}});
+      provider.get.mockRejectedValueOnce(Object.assign(new Error('Not found'),{providerStatus:404}));
+      await expect(engine.cancelCheckout(u.id,sub.id)).rejects.toMatchObject({status:409});
+      await prisma.userSubscription.update({where:{id:sub.id},data:{checkoutCaptureStartedAt:null}});
+      provider.get.mockRejectedValueOnce(Object.assign(new Error('Denied'),{providerStatus:403,status:503}));
+      await expect(engine.cancelCheckout(u.id,sub.id)).rejects.toMatchObject({status:503});
+      provider.get.mockRejectedValueOnce(Object.assign(new Error('Not found'),{providerStatus:404}));
+      await engine.cancelCheckout(u.id,sub.id);
+      expect(await engine.currentCheckout(u.id)).toBeNull();
+      expect((await prisma.userSubscription.findUnique({where:{id:sub.id}})).checkoutResolution).toBe('SANDBOX_LEGACY_TEST_RESET');
+      expect(await prisma.payment.findUnique({where:{subscriptionId:sub.id}})).toMatchObject({paypalOrderId:order.orderId,status:'created'});
+      const replacement=await engine.startCheckout(u.id,{planId:(await plan()).id});
+      expect((await engine.createOrder(u.id,replacement.id)).approvalUrl).toMatch(/sandbox\.paypal\.com/);
+      orders.get(order.orderId).status='APPROVED';
+      await expect(engine.finalize(order.orderId,u.id,'END_USER')).rejects.toMatchObject({status:409});
+      expect(provider.capture).not.toHaveBeenCalled();
+    } finally {
+      if(prevMode===undefined)delete process.env.PAYPAL_MODE;else process.env.PAYPAL_MODE=prevMode;
+      if(prevIds===undefined)delete process.env.PAYPAL_SANDBOX_RESET_CHECKOUT_IDS;else process.env.PAYPAL_SANDBOX_RESET_CHECKOUT_IDS=prevIds;
+    }
+  });
+
 });
