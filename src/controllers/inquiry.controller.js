@@ -1,4 +1,5 @@
 const prisma = require('../config/database');
+const entitlement=require('../services/propertyEntitlements.service');
 const {
     sendInquiryNotification,
     sendInquiryConfirmationToGuest,
@@ -36,7 +37,7 @@ const createInquiry = async (req, res) => {
 
         // Find property
         const property = await prisma.property.findFirst({
-            where: { OR: [{ id: propertyId }, { propertyId }] },
+            where: entitlement.publicWhere({OR:[{id:propertyId},{propertyId}]},'bookingManagement'),
             include: {
                 owner: { select: { email: true } },
             },

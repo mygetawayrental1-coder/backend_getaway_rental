@@ -1,5 +1,6 @@
 const { Prisma } = require('@prisma/client');
 const prisma = require('../config/database');
+const entitlement=require('../services/propertyEntitlements.service');
 const { getPagination, formatPaginatedResponse, parseJsonField } = require('../utils/helpers');
 const { verifyCaptcha } = require('./captcha.controller');
 const { createTypedNotification, NOTIFICATION_TYPES } = require('../services/notification.service');
@@ -36,7 +37,7 @@ function bookingOverlapFilter(propertyId, checkinDate, checkoutDate, statuses = 
 
 async function resolveProperty(propertyId) {
     return prisma.property.findFirst({
-        where: { OR: [{ id: propertyId }, { propertyId }] },
+        where: entitlement.publicWhere({OR:[{id:propertyId},{propertyId}]},'bookingManagement'),
         include: {
             owner: {
                 select: { id: true, email: true, firstName: true, lastName: true },
@@ -295,6 +296,7 @@ const createBooking = async (req, res) => {
         let booking;
         try {
             booking = await prisma.$transaction(async (tx) => {
+                await entitlement.assertNewBooking(property.id,tx);
                 const stay = await findStayConflicts(
                     property.id,
                     checkinDate,
@@ -379,6 +381,7 @@ const createBooking = async (req, res) => {
             data: formatBookingRow({ ...booking, payments: [] }),
         });
     } catch (error) {
+        if(error.status)return res.status(error.status).json({success:false,message:error.message});
         console.error('Create booking error:', error);
         res.status(500).json({ success: false, message: 'Failed to create booking.' });
     }
@@ -396,6 +399,10 @@ const getOwnerBookings = async (req, res) => {
             property: { ownerId: req.user.id },
         };
         if (status) where.status = String(status).toUpperCase();
+        if(entitlement.enabled()&&req.user.role!=='ADMIN'){
+            const ent=await entitlement.getEntitlements(req.user.id);
+            if(!ent?.bookingManagement)where.AND=[{status:{in:['CONFIRMED','ONGOING','COMPLETED','CANCELLED']}}];
+        }
 
         const orderBy =
             sort === 'checkin_asc'
@@ -605,6 +612,7 @@ const confirmBooking = async (req, res) => {
         let updated;
         try {
             updated = await prisma.$transaction(async (tx) => {
+                if(req.user.role!=='ADMIN')await entitlement.assertNewBooking(booking.propertyId,tx);
                 const stay = await findStayConflicts(
                     booking.propertyId,
                     booking.checkin,
@@ -673,6 +681,7 @@ const confirmBooking = async (req, res) => {
             data: formatBookingRow(updated, { includeOwnerNotes: true }),
         });
     } catch (error) {
+        if(error.status)return res.status(error.status).json({success:false,message:error.message});
         console.error('Confirm booking error:', error);
         res.status(500).json({ success: false, message: 'Failed to confirm booking.' });
     }

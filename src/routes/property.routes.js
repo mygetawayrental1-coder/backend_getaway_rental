@@ -13,6 +13,7 @@ router.get('/location-suggestions', propertyController.getLocationSuggestions);
 router.all('/fetch-property-by-location', propertyController.getPropertiesByLocation);
 
 // Owner dashboard — OWNER only (plan purchase upgrades END_USER → OWNER)
+router.post('/publication-selection',authenticate,requireRole(ROLES.OWNER),propertyController.selectListings);
 router.get('/mine', authenticate, requireRole(ROLES.OWNER, ROLES.ADMIN), propertyController.getMyProperties);
 router.post('/create-property', authenticate, requireRole(ROLES.OWNER, ROLES.ADMIN), uploadMultiple, handleUploadError, propertyController.createProperty);
 router.post('/fetch-property-by-email', authenticate, requireRole(ROLES.OWNER, ROLES.ADMIN), propertyController.getPropertiesByEmail);

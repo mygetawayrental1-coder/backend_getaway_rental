@@ -75,4 +75,29 @@ async function chooseListings(userId,ids){
     return tx.property.findMany({where:{ownerId:userId},orderBy:[{listingPriority:'desc'},{createdAt:'asc'},{id:'asc'}]});
   });
 }
-module.exports={enabled,publicWhere,assertPublic,getEntitlements,allowedCalendars,project,publicRows,chooseListings};
+async function assertNewBooking(propertyId,tx=prisma){
+  if(!enabled())return;
+  await assertPublic(propertyId,tx,'bookingManagement');
+}
+async function assertCalendar(propertyId,source,url,tx=prisma){
+  if(!enabled())return;
+  const property=await tx.property.findUnique({where:{id:propertyId}});
+  if(!property)throw error(404,'Property not found.');
+  const ent=await getEntitlements(property.ownerId,tx);
+  const allowed=allowedCalendars(property,ent);
+  if(!ent||property.status!=='Active'||property.listingPausedByPlan||(!ent.admin&&allowed[source]!==url))throw error(403,'This calendar connection is paused or not included in your plan.');
+}
+function changedPayload(previous,next){
+  const same=(a,b)=>JSON.stringify(decoded(a,a))===JSON.stringify(decoded(b,b));
+  const payload={};
+  if(next.images!==undefined&&!same(previous.images,next.images))payload.photoCount=decoded(next.images,[]).length;
+  for(const key of ['icalUrls','personalWebsiteUrl','virtualTourUrl','socialMediaUrls','cityClassified','isFeatured']){
+    if(next[key]!==undefined&&!same(previous[key],next[key]))payload[key]=next[key];
+  }
+  return payload;
+}
+async function assertOwnerMutation(userId,tx=prisma){
+  if(!enabled())return;
+  if(!await getEntitlements(userId,tx))throw error(403,'An active hosting plan is required.');
+}
+module.exports={enabled,publicWhere,assertPublic,getEntitlements,allowedCalendars,project,publicRows,chooseListings,assertNewBooking,assertCalendar,changedPayload,assertOwnerMutation};

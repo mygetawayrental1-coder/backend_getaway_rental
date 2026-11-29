@@ -2,6 +2,7 @@ const { Prisma } = require('@prisma/client');
 const prisma = require('../config/database');
 const { getPagination, formatPaginatedResponse } = require('../utils/helpers');
 const { verifyCaptcha } = require('./captcha.controller');
+const entitlement=require('../services/propertyEntitlements.service');
 const {
     sendGuestRequestNotification,
     sendGuestRequestConfirmationToGuest,
@@ -222,7 +223,7 @@ const createGuestRequest = async (req, res) => {
         }
 
         const property = await prisma.property.findFirst({
-            where: { OR: [{ id: propertyId }, { propertyId }] },
+            where: entitlement.publicWhere({OR:[{id:propertyId},{propertyId}]},'bookingManagement'),
             include: {
                 owner: {
                     select: {
@@ -651,6 +652,7 @@ const updateGuestRequestStatus = async (req, res) => {
 
             try {
                 const txResult = await prisma.$transaction(async (tx) => {
+                    if(req.user.role!=='ADMIN')await entitlement.assertNewBooking(request.propertyId,tx);
                     const conflicts = await findStayConflicts(
                         request.propertyId,
                         checkin,

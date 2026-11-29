@@ -57,11 +57,14 @@ class IcalService {
      * @returns {Promise<{ imported: number, updated: number, removed: number }>}
      */
     async importFromUrl(propertyId, source, url) {
+        const entitlement=require('./propertyEntitlements.service');
+        await entitlement.assertCalendar(propertyId,source,url);
         const stats = { imported: 0, updated: 0, removed: 0 };
         try {
             const { assertSafeHttpsUrl } = require('../utils/safeRemoteUrl');
         const safeUrl = await assertSafeHttpsUrl(url);
         const events = await ical.async.fromURL(safeUrl);
+            await entitlement.assertCalendar(propertyId,source,url);
             const seenUids = new Set();
             const sourceKey = String(source || 'external');
 
