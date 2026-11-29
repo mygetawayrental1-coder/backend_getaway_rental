@@ -588,6 +588,23 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
       sales[0].status='COMPLETED';await service.verify(u.id,a.id);
       expect(await prisma.userSubscription.count({where:{userId:u.id,status:'ACTIVE'}})).toBe(0);
     });
+    test('recurring partial refund is reconciled only after confirmed stop, and repeated scans do not reopen it',async()=>{
+      const {u,p,args}=await fixture(),a=await service.start(u.id,args);
+      const actor=await user();await prisma.user.update({where:{id:actor.id},data:{role:'ADMIN'}});
+      remote.status='ACTIVE';sales=[sale()];await service.verify(u.id,a.id);
+      sales[0].status='PARTIALLY_REFUNDED';await service.verify(u.id,a.id);
+      const reconcile=require('../../src/services/financialReconciliation.service');
+      const body={expectedReason:'RECURRING_PAYMENT_REVERSED',retainedMinor:7000,confirmedMerchantHistory:true,note:'Verified settled recurring partial refund in merchant activity.'};
+      await expect(reconcile.resolve(actor.id,'sale',sales[0].id,body)).rejects.toMatchObject({status:409});
+      expect((await service.cancel(u.id,a.id)).status).toBe('CANCELLED');
+      const result=await reconcile.resolve(actor.id,'sale',sales[0].id,body);
+      expect(result).toMatchObject({retainedMinor:7000,creditLossMinor:3000});
+      expect(await prisma.userSubscription.findUnique({where:{recurringSaleId:sales[0].id}})).toMatchObject({status:'ACTIVE',billingPaidMinor:7000,autoRenew:false});
+      await service.verify(u.id,a.id);
+      expect(await service.currentAgreement(u.id)).toBeNull();
+      expect(await prisma.recurringSale.findUnique({where:{id:sales[0].id}})).toMatchObject({retainedMinor:7000,reviewedStatus:'PARTIALLY_REFUNDED'});
+      expect(await prisma.paymentReconciliation.count({where:{userId:u.id}})).toBe(1);
+    });
     test('disabled recurring creation and existing paid account are protected',async()=>{
       const {u,p,args}=await fixture();
       process.env.V21_RECURRING_BILLING_ENABLED='false';
@@ -847,6 +864,23 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
       await reconciliation.resolve(actor.id,'checkout',sub.id,evidence('PAYMENT_PARTIALLY_REFUNDED',6000));
       expect(await prisma.payment.findUnique({where:{paypalOrderId:order.orderId}})).toMatchObject({retainedMinor:6000,amount:100});
     });
+  });
+
+  test('native payment API preserves approved mobile deep-link scheme and rejects arbitrary redirects',async()=>{
+    const u=await user(),p=await plan();
+    const sub=await engine.startCheckout(u.id,{planId:p.id,expectedAmountMinor:10000});
+    const app=require('express')();app.use(require('express').json());app.use('/payments',require('../../src/routes/payment.routes'));
+    const auth=req=>req.set('Authorization','Bearer '+u.id);
+    const order=await auth(request(app).post('/payments/create-order')).send({subscriptionId:sub.id,returnUrl:'mgwr://payment/success',cancelUrl:'mgwr://payment/cancel'});
+    expect(order.status).toBe(200);expect(order.body.data).toMatchObject({orderId:expect.any(String),amount:100,currency:'USD',approvalUrl:expect.stringContaining('sandbox.paypal.com')});
+    expect(provider.create.mock.calls[0][0].application_context).toMatchObject({return_url:'mgwr://payment/success',cancel_url:'mgwr://payment/cancel'});
+    orders.get(order.body.data.orderId).status='APPROVED';
+    const verified=await auth(request(app).post('/payments/verify')).send({orderId:order.body.data.orderId});
+    expect(verified.status).toBe(200);expect(verified.body.data).toMatchObject({status:'paid',subscriptionId:sub.id});
+    const v=await user(),next=await engine.startCheckout(v.id,{planId:p.id});
+    await engine.createOrder(v.id,next.id,{returnUrl:'https://evil.test',cancelUrl:'mgwr://payment/other'});
+    expect(provider.create.mock.calls[1][0].application_context.return_url).toMatch(/^https:\/\/example\.test\/pricing\?/);
+    expect(provider.create.mock.calls[1][0].application_context.cancel_url).toMatch(/^https:\/\/example\.test\/pricing\?/);
   });
 
 });

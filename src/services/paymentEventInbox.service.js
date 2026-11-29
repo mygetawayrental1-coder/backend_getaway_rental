@@ -89,7 +89,10 @@ async function reconcileDispute(event){
   }
   // A dispute decision alone is not proof of the actual net money movement.
   // Keep the case visible to administrators until a financial review is completed.
-  if(matched===remote.disputed_transactions.length&&remote.status==='RESOLVED'&&targets.length&&await prisma.paymentReconciliation.count({where:{mode:getPayPalMode(),eventIds:{has:event.id},target:{in:targets}}})>=new Set(targets).size)return;
+  if(matched===remote.disputed_transactions.length&&remote.status==='RESOLVED'&&targets.length){
+    const audits=await prisma.paymentReconciliation.findMany({where:{mode:getPayPalMode(),eventIds:{has:event.id},target:{in:targets}},select:{target:true}});
+    if(targets.every(t=>audits.some(a=>a.target===t)))return;
+  }
   throw Object.assign(error(409,'Dispute requires merchant reconciliation.'),{providerCode:matched?'DISPUTE_REVIEW_REQUIRED':'DISPUTE_TRANSACTION_UNRESOLVED'});
 }
 async function processEvent(event){

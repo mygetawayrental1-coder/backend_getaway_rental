@@ -523,6 +523,7 @@ model UserSubscription {
   billingIntent String?
   billingReplacesId String?
   billingCreditMinor Int?
+  billingCreditLossMinor Int @default(0)
   billingCancelAt DateTime?
   billingNextPlanId String?
   billingEndedReason String?
@@ -1142,6 +1143,7 @@ model PaymentReconciliation {
   providerStatus String
   previousRetainedMinor Int
   retainedMinor Int
+  creditLossMinor Int @default(0)
   reason String
   note String
   eventIds String[] @default([])

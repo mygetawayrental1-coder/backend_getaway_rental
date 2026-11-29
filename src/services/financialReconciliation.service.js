@@ -54,19 +54,22 @@ function checkRetained(body,gross,prior,status,{reversal=false,disputes=0}={}){
 // Follow any already-used credit into descendants, never create or collect a new charge.
 async function adjustCredit(tx,term,loss){
   if(!term||loss<=0)return [];
-  const changed=[],seen=new Set(),queue=[{term,loss}];
+  const changed=[],seen=new Set(),queue=[{term,loss,inherited:false}];
   while(queue.length){
-    const {term:t,loss:n}=queue.shift();
+    const {term:t,loss:n,inherited}=queue.shift();
     if(seen.has(t.id))throw error(409,'Billing credit chain requires review.');
     seen.add(t.id);
-    if(t.status==='PENDING'&&t.id!==term.id)throw error(409,'Resolve the pending replacement checkout before reconciling its source credit.');
-    if(t.billingPaidMinor!=null){
-      const next=Math.max(0,t.billingPaidMinor-n);
-      await tx.userSubscription.update({where:{id:t.id},data:{billingPaidMinor:next,billingQuote:Prisma.DbNull}});
-      changed.push({id:t.id,before:t.billingPaidMinor,after:next});
-    }
+    const data={billingQuote:Prisma.DbNull};
+    if(inherited)data.billingCreditLossMinor=(t.billingCreditLossMinor||0)+n;
+    if(t.billingPaidMinor!=null)data.billingPaidMinor=Math.max(0,t.billingPaidMinor-n);
+    await tx.userSubscription.update({where:{id:t.id},data});
+    changed.push({id:t.id,before:t.billingPaidMinor,after:data.billingPaidMinor??t.billingPaidMinor,creditImpairment:inherited?n:0,quoteInvalidated:inherited&&t.status==='PENDING'});
     const children=await tx.userSubscription.findMany({where:{userId:t.userId,billingReplacesId:t.id,billingCreditMinor:{gt:0}}});
-    for(const child of children)queue.push({term:child,loss:Math.min(n,child.billingCreditMinor)});
+    for(const child of children){
+      const remaining=Math.max(0,child.billingCreditMinor-(child.billingCreditLossMinor||0));
+      const impaired=Math.min(n,remaining);
+      if(impaired>0)queue.push({term:child,loss:impaired,inherited:true});
+    }
   }
   return changed;
 }
@@ -87,13 +90,26 @@ async function resolveCheckout(adminId,id,body){
   const sub=await prisma.userSubscription.findUnique({where:{id},include:{payment:true}});
   if(!sub?.payment||!checkoutReasons.includes(sub.checkoutReviewReason)||body.expectedReason!==sub.checkoutReviewReason||!knownMode(sub.checkoutMode))throw error(409,'This checkout is not eligible for this financial resolution.');
   const pay=sub.payment,target=targetOf('checkout',id);
-  const state=checkOrder(await orders.get(pay.paypalOrderId),sub,pay),capture=state.capture;
+  const remoteOrder=await orders.get(pay.paypalOrderId);
+  const state=checkOrder(remoteOrder,sub,pay),capture=state.capture;
   if(!capture||!capture.id||(pay.paypalPaymentId&&pay.paypalPaymentId!==capture.id))throw error(409,'Capture identity requires review.');
   const events=await pendingEvents(target);
   const disputes=await verifyDisputes(events,capture.id);
   if(sub.checkoutReviewReason==='PAYMENT_DISPUTE_REVIEW'&&!disputes)throw error(409,'Dispute notification has not been linked to this checkout. Retry event recovery first.');
   const gross=minor(pay.amount),prior=pay.retainedMinor??(pay.status==='refunded'?0:gross);
   checkRetained(body,gross,prior,capture.status,{disputes,reversal:events.some(e=>e.eventType==='PAYMENT.CAPTURE.REVERSED')});
+  // Provider-visible completed refunds are a lower bound on returned funds. A merchant
+  // history check remains mandatory because order data need not contain all adjustments.
+  const refunds=remoteOrder.purchase_units[0].payments?.refunds||[];
+  let knownRefunded=0;
+  const refundIds=new Set();
+  for(const refund of refunds){
+    if(refund.status==='PENDING')throw error(409,'A refund is still pending in PayPal. Confirm settlement first.');
+    if(refund.status!=='COMPLETED')continue;
+    if(!refund.id||refundIds.has(refund.id)||refund.amount?.currency_code!==pay.currency)throw error(409,'Refund records require review.');
+    refundIds.add(refund.id);knownRefunded+=minor(refund.amount.value);
+  }
+  if(knownRefunded>gross||body.retainedMinor>gross-knownRefunded)throw error(409,'Retained amount conflicts with provider-confirmed refunds.');
   if(sub.status==='PENDING'&&body.retainedMinor>0)throw error(409,'The payment never activated a term. Resolve the remaining payment in PayPal before closing this checkout.');
   return engine.locked(sub.userId,async tx=>{
     await assertAdmin(adminId,tx);
@@ -102,8 +118,8 @@ async function resolveCheckout(adminId,id,body){
     await sameEvents(tx,target,events);
     const loss=prior-body.retainedMinor;
     // Full automatic refund may have already zeroed retained funds but left carried credit unadjusted.
-    const previous=await tx.paymentReconciliation.findMany({where:{target,mode:mode()},select:{previousRetainedMinor:true,retainedMinor:true}});
-    const previouslyAdjusted=previous.reduce((n,x)=>n+x.previousRetainedMinor-x.retainedMinor,0);
+    const previous=await tx.paymentReconciliation.findMany({where:{target,mode:mode()},select:{creditLossMinor:true}});
+    const previouslyAdjusted=previous.reduce((n,x)=>n+x.creditLossMinor,0);
     const creditLoss=Math.max(loss,gross-body.retainedMinor-previouslyAdjusted);
     const adjustments=await adjustCredit(tx,fresh,creditLoss);
     if(fresh.checkoutCouponReserved&&fresh.couponId&&body.retainedMinor===0)await tx.coupon.updateMany({where:{id:fresh.couponId,usedCount:{gt:0}},data:{usedCount:{decrement:1}}});
@@ -111,7 +127,7 @@ async function resolveCheckout(adminId,id,body){
     await tx.userSubscription.update({where:{id},data:{checkoutReviewReason:null,checkoutNextCheckAt:null,checkoutResolvedAt:new Date(),checkoutResolution:'ADMIN_FINANCIAL_RECONCILIATION',checkoutResolvedBy:adminId,
       checkoutResolutionNote:body.note.trim(),...(body.retainedMinor===0?{checkoutCouponReserved:false,...(['ACTIVE','PENDING'].includes(fresh.status)?{status:'CANCELLED',billingEndedReason:'PAYMENT_RECONCILED',autoRenew:false}:{})}:{})}});
     await updateRole(tx,sub.userId);
-    return record(tx,{target,userId:sub.userId,adminId,providerReference:capture.id,providerStatus:capture.status,previousRetainedMinor:Math.max(prior,gross-previouslyAdjusted),retainedMinor:body.retainedMinor,reason:sub.checkoutReviewReason,note:body.note.trim(),creditAdjustments:adjustments},events);
+    return record(tx,{target,userId:sub.userId,adminId,providerReference:capture.id,providerStatus:capture.status,previousRetainedMinor:prior,retainedMinor:body.retainedMinor,creditLossMinor:creditLoss,reason:sub.checkoutReviewReason,note:body.note.trim(),creditAdjustments:adjustments},events);
   });
 }
 async function resolveSale(adminId,id,body){
@@ -140,7 +156,7 @@ async function resolveSale(adminId,id,body){
     const adjustments=await adjustCredit(tx,term,prior-body.retainedMinor);
     if(term&&body.retainedMinor===0&&['ACTIVE','PENDING'].includes(term.status))await tx.userSubscription.update({where:{id:term.id},data:{status:'CANCELLED',billingEndedReason:'PAYMENT_RECONCILED',autoRenew:false}});
     await tx.recurringSale.update({where:{id},data:{retainedMinor:body.retainedMinor,reviewedStatus:sale.status}});
-    const result=await record(tx,{target,userId:a.userId,adminId,providerReference:id,providerStatus:sale.status,previousRetainedMinor:prior,retainedMinor:body.retainedMinor,reason:a.reviewReason,note:body.note.trim(),creditAdjustments:adjustments},events);
+    const result=await record(tx,{target,userId:a.userId,adminId,providerReference:id,providerStatus:sale.status,previousRetainedMinor:prior,retainedMinor:body.retainedMinor,creditLossMinor:prior-body.retainedMinor,reason:a.reviewReason,note:body.note.trim(),creditAdjustments:adjustments},events);
     const all=await tx.recurringSale.findMany({where:{agreementId:a.id}});
     let outstanding=false;
     for(const s of all)if((losses.includes(s.status)&&s.reviewedStatus!==s.status)||(await pendingEvents(targetOf('sale',s.id),tx)).some(e=>disputeType(e.eventType))){outstanding=true;break;}
