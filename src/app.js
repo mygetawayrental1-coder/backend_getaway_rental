@@ -57,6 +57,7 @@ app.set('trust proxy', 1);
 startIcalScheduler();
 require('./services/paymentRecovery.service').startPaymentRecovery();
 require('./services/subscriptionLifecycle.service').startExpiryWorker();
+require('./services/recurringBilling.service').startRecovery();
 
 // Middleware
 app.use(morgan('tiny'));

@@ -2,6 +2,7 @@ const { error, quoteMinor } = require('./checkoutPolicy');
 
 const LEGACY = 'LEGACY';
 const PREPAID = 'PREPAID';
+const dated = sub => ['PREPAID','RECURRING'].includes(sub.billingModel);
 const MAX_MINOR = 2147483647;
 function interval(duration) {
   const name = String(duration || '').trim().toLowerCase();
@@ -27,10 +28,10 @@ function periodEnd(start, cadence) {
   return result;
 }
 function isCurrent(sub, at=new Date()) {
-  return !!sub && sub.status==='ACTIVE' && (sub.billingModel!==PREPAID || asDate(sub.endDate)>asDate(at));
+  return !!sub && sub.status==='ACTIVE' && (!dated(sub) || asDate(sub.endDate)>asDate(at));
 }
 function unusedCreditMinor(sub, at=new Date()) {
-  if (sub.billingModel!==PREPAID || !isCurrent(sub,at)) return 0;
+  if (!dated(sub) || !isCurrent(sub,at)) return 0;
   const paid=sub.billingPaidMinor;
   if (!Number.isInteger(paid) || paid<0 || paid>MAX_MINOR) throw error(409,'Billing history requires review.');
   const start=asDate(sub.startDate).getTime(), end=asDate(sub.endDate).getTime(), now=asDate(at).getTime();
@@ -43,7 +44,7 @@ function previewChange(sub, plan, at=new Date()) {
   if (!plan || plan.status!=='Active') throw error(404,'Plan is unavailable.');
   const cadence=interval(plan.duration);
   const total=quoteMinor(plan,null);
-  if (sub.billingModel!==PREPAID) return {kind:'LEGACY_REVIEW',available:false,reason:'Existing purchased benefits require an explicit migration policy.',targetPlanId:plan.id};
+  if (!dated(sub)) return {kind:'LEGACY_REVIEW',available:false,reason:'Existing purchased benefits require an explicit migration policy.',targetPlanId:plan.id};
   if(sub.planId===plan.id) return {kind:'RENEWAL',available:false,reason:'Renewal purchase is not enabled yet.',targetPlanId:plan.id,interval:cadence,amountMinor:total};
   if(sub.billingInterval!==cadence) return {kind:'INTERVAL_CHANGE',available:false,reason:'Changing billing frequency requires an approved transition policy.',targetPlanId:plan.id};
   // Price alone does not prove that one plan is an entitlement upgrade.
@@ -57,7 +58,7 @@ function newTerms(plan, paidMinor, at=new Date()) {
   return {billingModel:PREPAID,billingInterval,billingPaidMinor:paidMinor,startDate,endDate:periodEnd(startDate,billingInterval),autoRenew:false};
 }
 function enabled() { return process.env.V21_PREPAID_BILLING_ENABLED === 'true'; }
-const activeWhere = (at=new Date()) => ({status:'ACTIVE',OR:[{billingModel:null},{billingModel:PREPAID,endDate:{gt:at}}]});
+const activeWhere = (at=new Date()) => ({status:'ACTIVE',OR:[{billingModel:null},{billingModel:{in:['PREPAID','RECURRING']},endDate:{gt:at}}]});
 function assertEnabled() {if(!enabled())throw error(503,'Subscription changes are not enabled yet.');}
 function comparePlans(current,target) {
   const limits=['maxProperties','maxPhotos','maxCalendarSyncs'];
@@ -77,14 +78,14 @@ function executableQuote(sub, plan, at=new Date()) {
   const cadence=interval(plan.duration);
   const kind=comparePlans(sub.plan,plan);
   const priceMinor=quoteMinor(plan,null);
-  const legacy=sub.billingModel!==PREPAID;
+  const legacy=!dated(sub);
   if(!legacy && kind==='DOWNGRADE')return {kind,action:'SCHEDULE',targetPlanId:plan.id,interval:cadence,amountMinor:0,priceMinor,creditMinor:0,currency:'USD',effectiveAt:sub.endDate,requiresLegacyConsent:false};
   const creditMinor=legacy?0:Math.min(priceMinor,unusedCreditMinor(sub,at));
   return {kind,action:'REPLACE',targetPlanId:plan.id,interval:cadence,priceMinor,creditMinor,amountMinor:priceMinor-creditMinor,currency:'USD',requiresLegacyConsent:legacy};
 }
 function savedQuote(sub,plan,at=new Date()) {
   const q=executableQuote(sub,plan,at);
-  return {...q,quoteId:require('node:crypto').randomUUID(),sourceSubscriptionId:sub.id,sourceEnd:sub.endDate.toISOString(),sourcePlanVersion:sub.plan.updatedAt.toISOString(),targetPlanVersion:plan.updatedAt.toISOString(),expiresAt:new Date(Math.min(at.getTime()+15*60000,sub.billingModel===PREPAID?sub.endDate.getTime():Infinity)).toISOString(),...(q.effectiveAt?{effectiveAt:new Date(q.effectiveAt).toISOString()}:{})};
+  return {...q,quoteId:require('node:crypto').randomUUID(),sourceSubscriptionId:sub.id,sourceEnd:sub.endDate.toISOString(),sourcePlanVersion:sub.plan.updatedAt.toISOString(),targetPlanVersion:plan.updatedAt.toISOString(),expiresAt:new Date(Math.min(at.getTime()+15*60000,dated(sub)?sub.endDate.getTime():Infinity)).toISOString(),...(q.effectiveAt?{effectiveAt:new Date(q.effectiveAt).toISOString()}:{})};
 }
 function confirmQuote(sub,plan,id,at=new Date()) {
   const q=sub.billingQuote;

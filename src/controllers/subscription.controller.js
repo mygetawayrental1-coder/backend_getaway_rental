@@ -288,6 +288,7 @@ const previewPlanChange = async (req,res) => {
             const plan=await tx.subscriptionPlan.findUnique({where:{id:req.body.planId}});
             const billing=require('../services/billingPeriod.service');
             if(!billing.enabled())return previewChange(sub,plan);
+            await require('../services/recurringBilling.service').assertNoBlockingAgreement(tx,req.user.id);
             const q=billing.savedQuote(sub,plan);
             await tx.userSubscription.update({where:{id:sub.id},data:{billingQuote:q}});
             return {...q,available:true};
@@ -303,6 +304,7 @@ const adminAssignSubscription = async (req, res) => {
         const { planId, isCustom, customName, customMaxProperties } = req.body;
         const { locked } = require('../services/checkoutEngine.service');
         const sub = await locked(userId, async tx => {
+            await require('../services/recurringBilling.service').assertNoBlockingAgreement(tx,userId);
             const user = await tx.user.findUnique({ where: { id: userId } });
             if (!user || !user.isActive || user.role === 'ADMIN') throw Object.assign(new Error('Active customer required.'), { status: 400 });
             if (await tx.userSubscription.findFirst({ where: { userId, OR: [{ status: 'PENDING' }, { checkoutReviewReason: { not: null } }] } }))
@@ -334,6 +336,7 @@ const cancelSubscription = async (req, res) => {
         }
         const { locked } = require('../services/checkoutEngine.service');
         await locked(req.user.id, async tx => {
+            await require('../services/recurringBilling.service').assertNoBlockingAgreement(tx,req.user.id);
             const sub = await tx.userSubscription.findFirst({ where: { userId: req.user.id, status: 'ACTIVE' } });
             if (!sub) throw Object.assign(new Error('No active plan.'), { status: 404 });
             if(await tx.userSubscription.findFirst({where:{userId:req.user.id,OR:[{status:'PENDING'},{checkoutReviewReason:{not:null}}]}}))throw Object.assign(new Error('Resolve the pending checkout first.'),{status:409});

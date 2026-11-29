@@ -56,6 +56,7 @@ model User {
   inquiries        Inquiry[]
   subscriptions    UserSubscription[]
   payments         Payment[]
+  recurringAgreements RecurringAgreement[]
   ownerRequests    OwnerRequest[]
   wishlists        Wishlist[]
   notifications    Notification[]
@@ -474,6 +475,7 @@ model SubscriptionPlan {
   updatedAt DateTime @updatedAt
 
   subscriptions UserSubscription[]
+  recurringAgreements RecurringAgreement[]
   coupons       Coupon[]
 
   @@index([status])
@@ -521,6 +523,9 @@ model UserSubscription {
   billingNextPlanId String?
   billingEndedReason String?
   billingQuote Json?
+  recurringAgreementId String?
+  recurringSaleId String? @unique
+  recurringAgreement RecurringAgreement? @relation(fields:[recurringAgreementId],references:[id],onDelete:Restrict)
   @@index([billingModel, status, endDate])
   checkoutResolvedAt DateTime?
   checkoutResolution String?
@@ -1071,4 +1076,44 @@ model PayPalWebhookEvent {
   createdAt DateTime @default(now())
   @@index([mode, processedAt, nextAttemptAt])
   @@index([processedAt, createdAt])
+}
+
+model RecurringAgreement {
+  id String @id @default(cuid())
+  userId String
+  user User @relation(fields:[userId],references:[id],onDelete:Restrict)
+  planId String
+  plan SubscriptionPlan @relation(fields:[planId],references:[id],onDelete:Restrict)
+  providerPlanId String
+  providerId String? @unique
+  mode String
+  amountMinor Int
+  interval String
+  status String @default("CREATING")
+  requestId String @unique
+  requestBody Json
+  consentAt DateTime
+  cancelRequestedAt DateTime?
+  providerStatus String?
+  reviewReason String?
+  approvalUrl String?
+  scanFrom DateTime
+  nextCheckAt DateTime @default(now())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  periods UserSubscription[]
+  sales RecurringSale[]
+  @@index([userId,status])
+  @@index([mode,nextCheckAt])
+}
+model RecurringSale {
+  id String @id
+  agreementId String
+  agreement RecurringAgreement @relation(fields:[agreementId],references:[id],onDelete:Restrict)
+  amountMinor Int
+  status String
+  paidAt DateTime
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([agreementId,paidAt])
 }

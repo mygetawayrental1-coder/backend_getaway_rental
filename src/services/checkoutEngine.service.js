@@ -44,6 +44,7 @@ async function startCheckout(userId, { planId, couponId, couponCode, code, expec
   return locked(userId, async tx => {
     const user = await tx.user.findUnique({ where: { id: userId } });
     if (!user?.isActive || user.role === 'ADMIN') throw error(403, 'Customer account required.');
+    await require('./recurringBilling.service').assertNoBlockingAgreement(tx,userId);
     // Expire dated benefits before deciding whether a new purchase is allowed.
     if (billing.enabled()) await require('./subscriptionLifecycle.service').expireInTransaction(tx,userId,now());
     const existing = await tx.userSubscription.findFirst({ where: { userId, status: 'ACTIVE' }, include });

@@ -5,12 +5,12 @@ const lock=(id,fn)=>require('./checkoutEngine.service').locked(id,fn);
 const include={plan:true,payment:true};
 async function expireInTransaction(tx,userId,at=new Date()){
   // Never expire historical purchases or manual grants.
-  const changed=await tx.userSubscription.updateMany({where:{userId,status:'ACTIVE',billingModel:'PREPAID',endDate:{lte:at}},data:{status:'EXPIRED',billingEndedReason:'PERIOD_ENDED'}});
+  const changed=await tx.userSubscription.updateMany({where:{userId,status:'ACTIVE',billingModel:{in:['PREPAID','RECURRING']},endDate:{lte:at}},data:{status:'EXPIRED',billingEndedReason:'PERIOD_ENDED'}});
   if(changed.count && !(await tx.userSubscription.findFirst({where:{userId,...billing.activeWhere(at)}})))await tx.user.updateMany({where:{id:userId,role:'OWNER'},data:{role:'END_USER'}});
   return changed.count;
 }
 async function expireDue(at=new Date()){
-  const rows=await prisma.userSubscription.findMany({where:{status:'ACTIVE',billingModel:'PREPAID',endDate:{lte:at}},select:{userId:true},orderBy:{endDate:'asc'},take:100});
+  const rows=await prisma.userSubscription.findMany({where:{status:'ACTIVE',billingModel:{in:['PREPAID','RECURRING']},endDate:{lte:at}},select:{userId:true},orderBy:{endDate:'asc'},take:100});
   for(const row of rows)await lock(row.userId,tx=>expireInTransaction(tx,row.userId,at));
   return rows.length;
 }
@@ -19,6 +19,7 @@ async function guard(tx,userId,sourceId){
   if(!user?.isActive || user.role==='ADMIN')throw error(403,'Active customer required.');
   const current=await tx.userSubscription.findFirst({where:{userId,...billing.activeWhere()},include});
   if(!current || current.id!==sourceId)throw error(409,'Your subscription changed. Refresh and try again.');
+  await require('./recurringBilling.service').assertNoBlockingAgreement(tx,userId);
   if(await tx.userSubscription.findFirst({where:{userId,OR:[{status:'PENDING'},{checkoutReviewReason:{not:null}}]}}))throw error(409,'Resolve your pending checkout before changing your subscription.');
   return current;
 }
@@ -37,7 +38,7 @@ async function cancel(userId,{sourceSubscriptionId,immediate=false,confirmImmedi
   billing.assertEnabled();
   return lock(userId,async tx=>{
     const current=await guard(tx,userId,sourceSubscriptionId);
-    if(current.billingModel!=='PREPAID' && !immediate)throw error(400,'Historical plans have no paid period end. Confirm immediate cancellation explicitly.');
+    if(!['PREPAID','RECURRING'].includes(current.billingModel) && !immediate)throw error(400,'Historical plans have no paid period end. Confirm immediate cancellation explicitly.');
     if(immediate && confirmImmediate!==true)throw error(400,'Confirm immediate cancellation and loss of paid access.');
     if(!immediate)return tx.userSubscription.update({where:{id:current.id},data:{billingCancelAt:current.endDate,billingNextPlanId:null,billingQuote:require('@prisma/client').Prisma.DbNull},include});
     const closed=await tx.userSubscription.update({where:{id:current.id},data:{status:'CANCELLED',billingEndedReason:'CUSTOMER_CANCELLED',billingCancelAt:null,billingNextPlanId:null,billingQuote:require('@prisma/client').Prisma.DbNull},include});
@@ -58,7 +59,9 @@ async function overview(userId){
   const nextPlanId=current?.billingNextPlanId||(!current?latest?.billingNextPlanId:null);
   const next=nextPlanId?await prisma.subscriptionPlan.findFirst({where:{id:nextPlanId,status:'Active'}}):null;
   const due=!!current && current.billingModel==='PREPAID' && !current.billingCancelAt && current.endDate.getTime()-Date.now()<=7*86400000;
-  return {enabled:billing.enabled(),current,renewalDue:due,scheduledPlan:next,renewalMode:'MANUAL_PREPAID',canAutoRenew:false,latestExpired:current?null:latest};
+  const recurring=require('./recurringBilling.service');
+  const agreement=await recurring.currentAgreement(userId);
+  return {enabled:billing.enabled(),current,renewalDue:due,scheduledPlan:next,renewalMode:agreement?'PAYPAL_RECURRING':'MANUAL_PREPAID',canAutoRenew:recurring.enabled(),agreement:recurring.publicAgreement(agreement),latestExpired:current?null:latest};
 }
 let running=false;
 function startExpiryWorker(){
