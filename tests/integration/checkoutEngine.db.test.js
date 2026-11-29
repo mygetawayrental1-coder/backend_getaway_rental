@@ -928,4 +928,26 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
     expect(provider.create.mock.calls[1][0].application_context.cancel_url).toMatch(/^https:\/\/example\.test\/pricing\?/);
   });
 
+  test('customer billing history is private, paginated and distinguishes verified payment records',async()=>{
+    const u=await user(),v=await user(),p=await plan();
+    const sub=await engine.startCheckout(u.id,{planId:p.id});
+    const order=await engine.createOrder(u.id,sub.id,{});
+    const app=require('express')();app.use('/subscriptions',require('../../src/routes/subscription.routes'));
+    const read=(actor,query)=>request(app).get('/subscriptions/history'+query).set('Authorization','Bearer '+actor.id);
+    expect((await request(app).get('/subscriptions/history')).status).toBe(401);
+    expect((await read(v,'?kind=orders')).body.data.rows).toEqual([]);
+    expect((await read(u,'?kind=orders')).body.data.rows[0]).toMatchObject({receiptAvailable:false,reference:null,retainedMinor:null});
+    orders.get(order.orderId).status='APPROVED';await engine.finalize(order.orderId,u.id,'END_USER');
+    const paid=await read(u,'?kind=orders&limit=1');
+    expect(paid.status).toBe(200);expect(paid.headers['cache-control']).toContain('no-store');
+    expect(paid.body.data).toMatchObject({total:1,hasMore:false,rows:[{status:'paid',receiptAvailable:true,amountMinor:10000,retainedMinor:10000}]});
+    expect(paid.body.data.rows[0]).not.toHaveProperty('userId');
+    const terms=await read(u,'?kind=terms');expect(terms.body.data.rows[0]).toMatchObject({id:sub.id,status:'ACTIVE'});
+    expect(terms.body.data.rows[0]).not.toHaveProperty('checkoutRequestBody');
+    expect((await read(u,'?kind=terms&page=2&limit=1')).body.data.rows).toEqual([]);
+    expect((await read(u,'?kind=orders&limit=999')).status).toBe(400);
+    expect((await read(u,'?kind=unknown')).status).toBe(400);
+    expect((await read(u,'?kind=sales')).body.data.rows).toEqual([]);
+  });
+
 });

@@ -292,7 +292,8 @@ const previewPlanChange = async (req,res) => {
             await require('../services/recurringBilling.service').assertNoBlockingAgreement(tx,req.user.id);
             const q=billing.savedQuote(sub,plan);
             await tx.userSubscription.update({where:{id:sub.id},data:{billingQuote:q}});
-            return {...q,available:true};
+            const {planEntitlements}=require('../services/subscriptionAccess.service');
+            return {...q,available:true,sourcePlan:{name:sub.plan.name,entitlements:planEntitlements(sub.plan)},targetPlan:{name:plan.name,entitlements:planEntitlements(plan)}};
         });
         res.json({success:true,data:result});
     } catch(err) {res.status(err.status||500).json({success:false,message:err.status?err.message:'Billing preview unavailable.'});}
@@ -353,7 +354,9 @@ const billingConfig=async(req,res)=>{
   catch(e){res.status(503).json({success:false,message:'Billing configuration unavailable.'});}
 };
 const lifecycleHandler=operation=>async(req,res)=>{try{const service=require('../services/subscriptionLifecycle.service');const data=await service[operation](req.user.id,req.body);res.json({success:true,data});}catch(err){res.status(err.status||500).json({success:false,message:err.status?err.message:'Subscription operation unavailable.'});}};
+const billingHistory=async(req,res)=>{try{res.set('Cache-Control','private, no-store');res.json({success:true,data:await require('../services/ownerBillingHistory.service').history(req.user.id,req.query)});}catch(err){res.status(err.status||500).json({success:false,message:err.status?err.message:'Billing history unavailable.'});}};
 module.exports = {
+    billingHistory,
     billingConfig,
     billingOverview:lifecycleHandler('overview'),
     scheduleDowngrade:lifecycleHandler('schedule'),
