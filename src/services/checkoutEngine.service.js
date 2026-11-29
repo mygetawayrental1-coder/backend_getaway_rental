@@ -325,8 +325,8 @@ async function finalize(orderId, actorUserId, actorRole) {
   const sub = payment.subscription;
   ensureMode(sub);
   if (payment.status === 'refunded') throw error(409, 'Payment refunded.');
-  if (payment.status === 'paid' && sub.status === 'ACTIVE' && !sub.checkoutReviewReason) return payment;
-  if (payment.status === 'paid' && ['CANCELLED','EXPIRED'].includes(sub.status) && !sub.checkoutReviewReason) throw error(409, 'This historical subscription is no longer active.');
+  if (payment.status === 'paid' && billing.isCurrent(sub) && !sub.checkoutReviewReason) return payment;
+  if (payment.status === 'paid' && (['CANCELLED','EXPIRED'].includes(sub.status)||(sub.status==='ACTIVE'&&!billing.isCurrent(sub))) && !sub.checkoutReviewReason) throw Object.assign(error(409, 'This payment was already processed. Its original subscription is no longer active.'),{providerCode:'PAYMENT_ALREADY_SETTLED'});
   let order = await readSavedOrder(sub, payment);
   let state;
   try { state = checkOrder(order, sub, payment); }

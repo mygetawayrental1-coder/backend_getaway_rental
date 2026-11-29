@@ -14,7 +14,7 @@ async function assertNoBlockingAgreement(tx,userId){
     throw error(409,'Resolve or cancel automatic renewal before starting another purchase or changing plans.');
 }
 function publicAgreement(a){
-  return a?{id:a.id,planId:a.planId,status:a.status,providerStatus:a.providerStatus,amountMinor:a.amountMinor,currency:'USD',interval:a.interval,reviewRequired:!!a.reviewReason,cancelRequested:!!a.cancelRequestedAt,approvalUrl:a.status==='APPROVAL_PENDING'&&!a.cancelRequestedAt?a.approvalUrl:null}:null;
+  return a?{id:a.id,planId:a.planId,status:a.status,providerStatus:a.providerStatus,amountMinor:a.amountMinor,currency:'USD',interval:a.interval,reviewRequired:!!a.reviewReason,cancelRequested:!!a.cancelRequestedAt,hasProviderReference:!!a.providerId,approvalUrl:a.status==='APPROVAL_PENDING'&&!a.cancelRequestedAt?a.approvalUrl:null}:null;
 }
 async function currentAgreement(userId){
   return prisma.recurringAgreement.findFirst({where:{userId,...openWhere},orderBy:{createdAt:'desc'}});

@@ -592,4 +592,13 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
     });
   });
 
+  test('completed historical order is explicitly settled and cannot restart checkout',async()=>{
+    const {u,sub,order}=await checkout();
+    orders.get(order.orderId).status='APPROVED';
+    await engine.finalize(order.orderId,u.id,'END_USER');
+    await prisma.userSubscription.update({where:{id:sub.id},data:{status:'CANCELLED'}});
+    await expect(engine.finalize(order.orderId,u.id,'OWNER')).rejects.toMatchObject({status:409,providerCode:'PAYMENT_ALREADY_SETTLED'});
+    expect(provider.capture).toHaveBeenCalledTimes(1);
+  });
+
 });
