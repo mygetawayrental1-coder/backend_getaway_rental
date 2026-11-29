@@ -15,6 +15,10 @@ jest.mock('../../src/services/paypalOrders.service', () => ({
   create: jest.fn(), get: jest.fn(), capture: jest.fn()
 }));
 
+jest.mock('../../src/services/paypalSubscriptions.service',()=>({
+  ...jest.requireActual('../../src/services/paypalSubscriptions.service'),
+  plan:jest.fn(),create:jest.fn(),get:jest.fn(),cancel:jest.fn(),transactions:jest.fn()
+}));
 const enabled = process.env.RUN_CHECKOUT_DB_TESTS === '1';
 if (enabled) {
   const url = new URL(process.env.DATABASE_URL);
@@ -54,6 +58,8 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
   afterEach(async () => {
     await prisma.payment.deleteMany({ where:{ userId:{ in:users } } });
     await prisma.userSubscription.deleteMany({ where:{ userId:{ in:users } } });
+    await prisma.recurringSale.deleteMany({where:{agreement:{userId:{in:users}}}});
+    await prisma.recurringAgreement.deleteMany({where:{userId:{in:users}}});
     await prisma.coupon.deleteMany({ where:{ id:{ in:coupons } } });
     await prisma.subscriptionPlan.deleteMany({ where:{ id:{ in:plans } } });
     await prisma.user.deleteMany({ where:{ id:{ in:users } } });
@@ -472,6 +478,104 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
       await expect(engine.startCheckout(u.id,{planId:high.id,...changeArgs(q),acceptLegacyReplacement:false})).rejects.toMatchObject({status:400});
       await expect(lifecycle.cancel(u.id,{sourceSubscriptionId:prior.id})).rejects.toMatchObject({status:400});
       expect((await prisma.userSubscription.findUnique({where:{id:prior.id}})).status).toBe('ACTIVE');
+    });
+  });
+
+  describe('opt-in recurring billing with verified provider history',()=>{
+    const service=require('../../src/services/recurringBilling.service');
+    const pp=require('../../src/services/paypalSubscriptions.service');
+    const lifecycle=require('../../src/services/subscriptionLifecycle.service');
+    let env,remote,sales,remotePlan;
+    beforeEach(()=>{
+      env={...process.env};process.env.V21_PREPAID_BILLING_ENABLED='true';process.env.V21_RECURRING_BILLING_ENABLED='true';
+      remote=null;sales=[];
+      remotePlan={id:'P-TEST123',status:'ACTIVE',billing_cycles:[{tenure_type:'REGULAR',total_cycles:0,frequency:{interval_unit:'MONTH',interval_count:1},pricing_scheme:{fixed_price:{currency_code:'USD',value:'100.00'}}}],payment_preferences:{auto_bill_outstanding:false,payment_failure_threshold:1}};
+      pp.plan.mockReset().mockImplementation(async()=>structuredClone(remotePlan));
+      pp.create.mockReset().mockImplementation(async body=>{remote=remote||{id:'I-'+randomUUID(),custom_id:body.custom_id,plan_id:body.plan_id,status:'APPROVAL_PENDING',quantity:'1',links:[{rel:'approve',href:'https://www.sandbox.paypal.com/checkoutnow?token=agreement'}]};return {id:remote.id,status:remote.status,links:remote.links}});
+      pp.get.mockReset().mockImplementation(async()=>structuredClone(remote));
+      pp.transactions.mockReset().mockImplementation(async()=>({transactions:structuredClone(sales)}));
+      pp.cancel.mockReset().mockImplementation(async()=>{remote.status='CANCELLED'});
+    });
+    afterEach(()=>{for(const k of ['V21_PREPAID_BILLING_ENABLED','V21_RECURRING_BILLING_ENABLED','PAYPAL_RECURRING_PLAN_MAP']){if(env[k]===undefined)delete process.env[k];else process.env[k]=env[k]}});
+    async function fixture(){
+      const u=await user(),p=await plan(100);
+      process.env.PAYPAL_RECURRING_PLAN_MAP=JSON.stringify({sandbox:{[p.id]:'P-TEST123'}});
+      return {u,p,args:{planId:p.id,expectedAmountMinor:10000,consent:true}};
+    }
+    function sale(id='sale-'+randomUUID(),status='COMPLETED',value='100.00',time=new Date()){return {id,status,time:time.toISOString(),amount_with_breakdown:{gross_amount:{currency_code:'USD',value}}}}
+    test('consent, authoritative plan validation, no activation merely from buyer approval',async()=>{
+      const {u,p,args}=await fixture();
+      await expect(service.start(u.id,{...args,consent:false})).rejects.toMatchObject({status:400});
+      remotePlan.payment_preferences.auto_bill_outstanding=true;
+      await expect(service.start(u.id,args)).rejects.toMatchObject({status:409});
+      remotePlan.payment_preferences.auto_bill_outstanding=false;
+      const a=await service.start(u.id,args);
+      expect(a.approvalUrl).toMatch(/sandbox\.paypal\.com/);
+      expect((await service.start(u.id,args)).id).toBe(a.id);
+      expect(pp.create).toHaveBeenCalledTimes(1);
+      await expect(engine.startCheckout(u.id,{planId:p.id})).rejects.toMatchObject({status:409});
+      remote.status='ACTIVE';await service.verify(u.id,a.id);
+      expect((await prisma.user.findUnique({where:{id:u.id}})).role).toBe('END_USER');
+      expect(await prisma.userSubscription.count({where:{userId:u.id}})).toBe(0);
+      const v=await user();await expect(service.verify(v.id,a.id)).rejects.toMatchObject({status:404});
+      await expect(service.cancel(v.id,a.id)).rejects.toMatchObject({status:404});
+    });
+    test('verified sale activates once, renewal extends one period, cancellation preserves paid access',async()=>{
+      const {u,args}=await fixture(),a=await service.start(u.id,args);
+      remote.status='ACTIVE';sales=[sale()];
+      await service.verify(u.id,a.id);
+      const first=await prisma.userSubscription.findFirst({where:{userId:u.id,status:'ACTIVE'}});
+      expect(first).toMatchObject({billingModel:'RECURRING',billingPaidMinor:10000,autoRenew:true});
+      await service.verify(u.id,a.id);
+      expect(await prisma.userSubscription.count({where:{userId:u.id}})).toBe(1);
+      const start=new Date(Date.now()-35*86400000),end=new Date(Date.now()-86400000);
+      await prisma.userSubscription.update({where:{id:first.id},data:{startDate:start,endDate:end}});
+      await engine.locked(u.id,tx=>lifecycle.expireInTransaction(tx,u.id));
+      sales.push(sale());
+      await service.verify(u.id,a.id);
+      expect(await prisma.userSubscription.count({where:{userId:u.id}})).toBe(2);
+      const active=await prisma.userSubscription.findFirst({where:{userId:u.id,status:'ACTIVE'}});
+      expect(active.recurringSaleId).toBe(sales[1].id);
+      const cancelled=await service.cancel(u.id,a.id);
+      expect(cancelled.status).toBe('CANCELLED');
+      expect(await prisma.userSubscription.findUnique({where:{id:active.id}})).toMatchObject({status:'ACTIVE',autoRenew:false,billingCancelAt:active.endDate});
+      expect((await prisma.user.findUnique({where:{id:u.id}})).role).toBe('OWNER');
+    });
+    test('failed renewal never extends access; wrong amount triggers review',async()=>{
+      const {u,args}=await fixture(),a=await service.start(u.id,args);
+      remote.status='SUSPENDED';sales=[sale(undefined,'FAILED')];
+      await service.verify(u.id,a.id);
+      expect(await prisma.userSubscription.count({where:{userId:u.id}})).toBe(0);
+      remote.status='ACTIVE';sales.push(sale(undefined,'COMPLETED','99.00'));
+      const result=await service.verify(u.id,a.id);
+      expect(result.reviewRequired).toBe(true);
+      expect(await prisma.userSubscription.count({where:{userId:u.id}})).toBe(0);
+    });
+    test('refund reconciliation never grants duplicate access',async()=>{
+      const {u,args}=await fixture(),a=await service.start(u.id,args);
+      remote.status='ACTIVE';sales=[sale()];
+      await service.verify(u.id,a.id);
+      sales[0].status='REFUNDED';await service.verify(u.id,a.id);
+      expect(await prisma.userSubscription.count({where:{userId:u.id,status:'ACTIVE'}})).toBe(0);
+      expect((await prisma.user.findUnique({where:{id:u.id}})).role).toBe('END_USER');
+      sales[0].status='COMPLETED';await service.verify(u.id,a.id);
+      expect(await prisma.userSubscription.count({where:{userId:u.id,status:'ACTIVE'}})).toBe(0);
+    });
+    test('disabled recurring creation and existing paid account are protected',async()=>{
+      const {u,p,args}=await fixture();
+      process.env.V21_RECURRING_BILLING_ENABLED='false';
+      await expect(service.start(u.id,args)).rejects.toMatchObject({status:503});
+      process.env.V21_RECURRING_BILLING_ENABLED='true';
+      await prisma.userSubscription.create({data:{userId:u.id,planId:p.id,status:'ACTIVE',endDate:new Date('9999-12-31T00:00:00Z')}});
+      await expect(service.start(u.id,args)).rejects.toMatchObject({status:409});
+      expect(pp.create).not.toHaveBeenCalled();
+    });
+    test('expiry reminders are idempotent across concurrent workers',async()=>{
+      const u=await user(),p=await plan(0);
+      const sub=await engine.startCheckout(u.id,{planId:p.id});
+      await prisma.userSubscription.update({where:{id:sub.id},data:{endDate:new Date(Date.now()+86400000)}});
+      await Promise.all([lifecycle.expiryReminders(),lifecycle.expiryReminders()]);
+      expect(await prisma.notification.count({where:{userId:u.id,type:'subscription_expiring'}})).toBe(1);
     });
   });
 
