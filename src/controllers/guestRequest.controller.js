@@ -364,6 +364,7 @@ const createGuestRequest = async (req, res) => {
             if(!current||current.status!=='Active')throw Object.assign(Error('Property is no longer available.'),{status:409});
             capacity(party.guests,current.guests);
             if(dates){const conflicts=await findStayConflicts(property.id,dates.checkinDate,dates.checkoutDate,{tx});if(hasConflicts(conflicts))throw Object.assign(Error(conflictMessage(conflicts)),{status:409});}
+            if(dates){const duplicate=await tx.guestRequest.findFirst({where:{propertyId:property.id,email:{equals:guestEmail,mode:'insensitive'},checkin:dates.checkinDate,checkout:dates.checkoutDate,status:{in:PENDING_REQUEST_STATUSES}},select:{id:true}});if(duplicate)throw Object.assign(Error('A request for these dates is already pending.'),{status:409});}
             return tx.guestRequest.create({
             data: {
                 propertyId: property.id,
@@ -391,7 +392,7 @@ const createGuestRequest = async (req, res) => {
         });
 
         };
-        const guestRequest=entitlement.enabled()?await require('../services/checkoutEngine.service').locked(property.owner.id,createRequest):await createRequest(prisma);
+        const guestRequest=await require('../services/checkoutEngine.service').locked(property.owner.id,createRequest);
         const mailData = emailPayload(guestRequest, property, quote, customFieldLabels);
 
         // Await both emails (in parallel) before responding — fire-and-forget after res.json()
@@ -802,10 +803,9 @@ const updateGuestRequestStatus = async (req, res) => {
                 });
             }
         } else {
-            updated = await prisma.guestRequest.update({
-                where: { id },
-                data: { status },
-            });
+            const change=await prisma.guestRequest.updateMany({where:{id,status:previousStatus},data:{status}});
+            if(change.count!==1)return res.status(409).json({success:false,message:'Request status changed. Refresh and retry.'});
+            updated=await prisma.guestRequest.findUnique({where:{id}});
         }
 
         if (status === 'REJECTED' && previousStatus !== 'REJECTED') {
@@ -863,7 +863,9 @@ const deleteGuestRequest = async (req, res) => {
             });
         }
 
-        await prisma.guestRequest.delete({ where: { id } });
+        if(request.status==='ACCEPTED')return res.status(409).json({success:false,message:'Confirmed reservations must be managed from Bookings.'});
+        const deleted=await prisma.guestRequest.deleteMany({where:{id,status:request.status}});
+        if(deleted.count!==1)return res.status(409).json({success:false,message:'Request status changed. Refresh and retry.'});
 
         res.json({
             success: true,

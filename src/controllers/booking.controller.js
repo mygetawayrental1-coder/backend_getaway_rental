@@ -314,6 +314,8 @@ const createBooking = async (req, res) => {
                 );
                 if (hasConflicts(stay)) return { conflict: stay };
 
+                const duplicate=await tx.booking.findFirst({where:{propertyId:property.id,guestEmail:{equals:guestEmail,mode:'insensitive'},checkin:checkinDate,checkout:checkoutDate,status:'PENDING'},select:{id:true}});
+                if(duplicate)throw Object.assign(Error('A booking request for these dates is already pending.'),{status:409});
                 const created = await tx.booking.create({
                     data: {
                         propertyId: property.id,

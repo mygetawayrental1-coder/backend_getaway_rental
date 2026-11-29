@@ -1,10 +1,13 @@
 const {error}=require('./checkoutPolicy');
 const {validateDateRange}=require('../utils/stayAvailability');
 function dateOnly(value){
- if(typeof value!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(value))throw error(400,'Use valid check-in and check-out calendar dates.');
- const d=new Date(value+'T00:00:00.000Z');
- if(!Number.isFinite(d.getTime())||d.toISOString().slice(0,10)!==value)throw error(400,'Use valid check-in and check-out calendar dates.');
- return d;
+ if(typeof value!=='string'||!/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2}))?$/.test(value))throw error(400,'Use valid check-in and check-out calendar dates.');
+ const day=value.slice(0,10),d=new Date(day+'T00:00:00.000Z');
+ if(!Number.isFinite(d.getTime())||d.toISOString().slice(0,10)!==day)throw error(400,'Use valid check-in and check-out calendar dates.');
+ if(value.length===10)return d;
+ const timestamp=new Date(value);
+ if(!Number.isFinite(timestamp.getTime()))throw error(400,'Use valid check-in and check-out calendar dates.');
+ return new Date(Date.UTC(timestamp.getUTCFullYear(),timestamp.getUTCMonth(),timestamp.getUTCDate()));
 }
 function stayDates(checkin,checkout,{optional=false}={}){
  if(optional&&checkin==null&&checkout==null)return null;
