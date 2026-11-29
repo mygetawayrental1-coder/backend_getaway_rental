@@ -74,7 +74,7 @@ async function overview(userId){
 }
 let running=false;
 function startExpiryWorker(){
-  if(!billing.enabled()||process.env.NODE_ENV==='test')return;
+  if(process.env.NODE_ENV==='test')return;
   const tick=async()=>{if(running)return;running=true;try{await expireDue();await expiryReminders();}catch(e){console.warn('[billing-expiry]',e.code||e.name);}finally{running=false;}};
   const timer=setInterval(tick,60000);timer.unref();void tick();
 }

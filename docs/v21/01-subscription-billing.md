@@ -1,24 +1,15 @@
-# Section 1 — Subscription & billing (draft, not release-ready)
-
-## Existing behavior and compatibility
-Orders API currently grants a lifetime date. Preserve all existing records and pending checkout contracts; no retroactive expiry or inferred recurring consent. This PR is deliberately a foundation only and does not change checkout activation, subscription cancellation, or public entitlements. No production deployment.
-
-## Proposed billing policy (requires business approval before enabling)
-- New one-time purchases are prepaid calendar periods, beginning on verified activation. Calendar months/years in UTC with month-end clamping. Do not advertise auto-renewal on one-time orders.
-- Recurring billing must be opt-in via a separate PayPal Subscriptions agreement, with provider subscription/plan identifiers, verified renewal events, unique provider transaction ledger entries, and cancellation/suspension reconciliation. Never infer consent from a prior Orders capture.
-- Proposed paid upgrade: verified payment for a new term, credit limited to unused actual prepaid amount; no inferred credit on historic or manual plans. Entitlement comparison is required, not price ranking.
-- Proposed downgrade at paid period end, with explicit listing/photo/calendar selection and no irreversible deletion. Cancellation at paid period end by default, separate explicit immediate cancellation policy. Preserve guest obligations.
-- Monthly/yearly switches, refunds, chargebacks, failed renewal grace and legacy transition terms need an approved policy.
-
-## Implemented here
-Nullable billing terms + additive migration; period and exact minor-unit credit calculations; authenticated read-only preview with available=false; regression tests. Existing payment execution remains unchanged. CI targets this feature branch.
-
-## Outstanding before Section 1 can be marked complete
-Wire verified initial and renewal payment activation to terms; implement lifecycle commands and audit records under existing per-user lock; distinguish current subscription from pending purchase; recurring provider integration and consent; renewal/expiry worker, notices, failed-payment grace; cancellation and upgrade/downgrade transitions; entitlement reconciliation (Section 2 dependency); website and mobile API contract review. Test actual Sandbox recurring agreements and payment events, including out-of-order and duplicate deliveries, migration and rollback. No automatic renewal or customer-facing lifecycle action should be released before those gates.
-
-## Acceptance checks
-- Month-end, leap year, timezone, expiry equality, zero/discounted price, cents rounding.
-- Existing lifetime/custom/manual plans unchanged.
-- Preview is authenticated and cannot mutate or charge.
-- A failed new payment never removes current access.
-- No provider call from read-only quote.
+# Section 1 — Subscription and billing lifecycle (draft PR)
+## Implemented backend paths
+- New prepaid monthly/yearly periods at verified activation, UTC calendar arithmetic and explicit expiry.
+- Legacy lifetime and manually assigned subscriptions remain unchanged. Explicit consent required before replacing legacy benefits. No inferred historical credit.
+- Upgrade or immediate plan replacement: saved 15-minute quote, actual allocated paid value for credit, server-side plan version checks, serialized source-to-target transition after payment. Old access survives failed/abandoned checkout.
+- Prepaid downgrade: schedule a plan preference at paid-period end. The lower plan requires a newly approved payment after expiry; scheduling alone does not grant unpaid access. Users can clear the schedule. Manual renewal is available after expiry, not an advance charge.
+- Cancellation: scheduled at period end by default, explicit immediate cancellation with confirmation; historical plans require immediate-cancellation confirmation. Pending payments block cancellation until safely reconciled.
+- Expiry worker, date-based entitlement checks and idempotent seven-day in-app reminders.
+- Opt-in PayPal Subscriptions agreements: separate provider plan mapping, explicit price consent, immutable agreement identity, durable idempotency key, independent sale ledger, provider transaction verification, renewal reconciliation and cancellation. Approval without a completed sale never grants access. Failed payments do not extend terms. Existing agreements must be stopped before a manual plan change; no silent switching or recurring mandate reuse.
+- Recurring cancellation preserves already paid access. Unresolved sales keep the purchase lock. Provider webhooks are signature-verified through the existing inbox; transaction events remain retryable until provider history catches up.
+- Additive migrations, authenticated API routes, role reconciliation, existing account/payment record protection.
+## Configuration and release gates
+Both V21_PREPAID_BILLING_ENABLED and V21_RECURRING_BILLING_ENABLED default off. PAYPAL_RECURRING_PLAN_MAP is server-only JSON keyed by environment and local plan ID; configure matching PayPal regular monthly/yearly plans without trials, setup fees, outstanding auto-billing or taxes. Subscribe the correct PayPal app webhook to recurring subscription lifecycle and sale events. Do not enable until business rules, Section 2 listing/booking obligations, customer UX (including renewal consent and plan change consequences), and actual Sandbox recurring purchase, renewal, cancellation, refund and recovery tests are approved. No mobile client source has been reviewed. Historical records and current V2 deployed behavior remain unchanged.
+## Validation
+CI exercises actual PostgreSQL migrations, unit tests, HTTP integration and simulated PayPal. Real provider recurring events and browser/mobile flows are NOT certified. Recurring review resolution tooling, full reversal/chargeback lifecycle and customer UI belong to later sections. Automatic renewal is not silently enabled for anyone.

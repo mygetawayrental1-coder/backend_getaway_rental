@@ -198,12 +198,13 @@ const deletePlan = async (req, res) => {
             });
         }
 
-        const [subCount, couponCount] = await Promise.all([
+        const [subCount, couponCount, recurringCount] = await Promise.all([
             prisma.userSubscription.count({ where: { planId: id } }),
             prisma.coupon.count({ where: { planId: id } }),
+            prisma.recurringAgreement.count({where:{planId:id}}),
         ]);
 
-        if (subCount > 0 || couponCount > 0) {
+        if (subCount > 0 || couponCount > 0 || recurringCount > 0) {
             const plan = await prisma.subscriptionPlan.update({
                 where: { id },
                 data: { status: 'Inactive' },

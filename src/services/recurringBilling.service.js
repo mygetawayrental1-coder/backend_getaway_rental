@@ -88,7 +88,7 @@ function saleShape(s,a){
   return {id:s.id,paidAt:at,amountMinor:minor(gross.value),status:s.status,agreementId:a.id};
 }
 async function applySales(tx,a,remote,sales){
-  let review=a.reviewReason==='CREATE_OUTCOME_UNKNOWN'?null:a.reviewReason;
+  let review=['CREATE_OUTCOME_UNKNOWN','RECURRING_PAYMENT_PENDING'].includes(a.reviewReason)?null:a.reviewReason;
   for(const s of sales.sort((x,y)=>new Date(x.time)-new Date(y.time)||String(x.id).localeCompare(String(y.id)))){
     const data=saleShape(s,a);
     const prior=await tx.recurringSale.findUnique({where:{id:data.id}});
@@ -138,11 +138,13 @@ async function reconcile(providerId,{saleId}={}){
     const fresh=await tx.recurringAgreement.findUnique({where:{id:a.id}});
     provider.validateAgreement(remote,fresh);
     if(!historical&&fresh.scanFrom>a.scanFrom)return fresh; // another scan won the lock
-    const review=await applySales(tx,fresh,remote,result.transactions);
+    let review=await applySales(tx,fresh,remote,result.transactions);
+    const unresolvedSale=await tx.recurringSale.findFirst({where:{agreementId:a.id,status:'PENDING'}});
+    if(unresolvedSale&&terminal.includes(remote.status)&&!review)review='RECURRING_PAYMENT_PENDING';
     const providerTerminal=terminal.includes(remote.status);
     const terminalAt=fresh.providerTerminalAt||(providerTerminal?now:null);
     const caughtUp=historical?fresh.scanFrom.getTime()>=now.getTime()-DAY:to>=now;
-    const status=terminal.includes(fresh.status)?fresh.status:providerTerminal?(caughtUp?remote.status:'CANCEL_REQUESTED'):fresh.cancelRequestedAt?'CANCEL_REQUESTED':['APPROVAL_PENDING','APPROVED','ACTIVE','SUSPENDED'].includes(remote.status)?remote.status:'REVIEW';
+    const status=terminal.includes(fresh.status)?fresh.status:providerTerminal?(caughtUp&&!unresolvedSale?remote.status:'CANCEL_REQUESTED'):fresh.cancelRequestedAt?'CANCEL_REQUESTED':['APPROVAL_PENDING','APPROVED','ACTIVE','SUSPENDED'].includes(remote.status)?remote.status:'REVIEW';
     const autoRenew=status==='ACTIVE'&&!review;
     await tx.userSubscription.updateMany({where:{recurringAgreementId:a.id,status:'ACTIVE'},data:{autoRenew}});
     if(providerTerminal) {
@@ -191,5 +193,13 @@ function startRecovery(){
   const timer=setInterval(tick,60000);timer.unref();tick();
 }
 function isRecurringEvent(type){return ['PAYMENT.SALE.COMPLETED','PAYMENT.SALE.REFUNDED','PAYMENT.SALE.REVERSED','BILLING.SUBSCRIPTION.CREATED','BILLING.SUBSCRIPTION.ACTIVATED','BILLING.SUBSCRIPTION.UPDATED','BILLING.SUBSCRIPTION.EXPIRED','BILLING.SUBSCRIPTION.CANCELLED','BILLING.SUBSCRIPTION.SUSPENDED','BILLING.SUBSCRIPTION.PAYMENT.FAILED'].includes(type);}
-async function reconcileEvent(providerId,saleId){return reconcile(providerId,{saleId});}
+async function reconcileEvent(providerId,saleId,eventType){
+  const agreement=await reconcile(providerId,{saleId});
+  if(saleId&&eventType?.startsWith('PAYMENT.SALE.')){
+    const sale=await prisma.recurringSale.findFirst({where:{id:saleId,agreementId:agreement.id}});
+    const accepted=eventType==='PAYMENT.SALE.COMPLETED'?['COMPLETED','REFUNDED','REVERSED','PARTIALLY_REFUNDED']:['REFUNDED','REVERSED','PARTIALLY_REFUNDED'];
+    if(!sale||!accepted.includes(sale.status))throw error(503,'Provider transaction history has not caught up with this event.');
+  }
+  return agreement;
+}
 module.exports={reconcileEvent,enabled,assertNoBlockingAgreement,currentAgreement,publicAgreement,start,verify,cancel,reconcile,recoverRecurring,startRecovery,isRecurringEvent};

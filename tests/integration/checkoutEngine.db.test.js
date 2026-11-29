@@ -570,6 +570,19 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
       await expect(service.start(u.id,args)).rejects.toMatchObject({status:409});
       expect(pp.create).not.toHaveBeenCalled();
     });
+    test('cancellation waits for pending sale resolution and event replay waits for provider history',async()=>{
+      const {u,p,args}=await fixture(),a=await service.start(u.id,args);
+      remote.status='ACTIVE';
+      const tx=sale(undefined,'PENDING');
+      await expect(service.reconcileEvent(remote.id,tx.id,'PAYMENT.SALE.COMPLETED')).rejects.toMatchObject({status:503});
+      sales=[tx];await service.verify(u.id,a.id);
+      expect((await service.cancel(u.id,a.id)).status).toBe('CANCEL_REQUESTED');
+      await expect(engine.startCheckout(u.id,{planId:p.id})).rejects.toMatchObject({status:409});
+      sales[0].status='DECLINED';
+      expect((await service.verify(u.id,a.id)).status).toBe('CANCELLED');
+      expect(await service.currentAgreement(u.id)).toBeNull();
+      expect((await engine.startCheckout(u.id,{planId:p.id})).status).toBe('PENDING');
+    });
     test('expiry reminders are idempotent across concurrent workers',async()=>{
       const u=await user(),p=await plan(0);
       const sub=await engine.startCheckout(u.id,{planId:p.id});
