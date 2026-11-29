@@ -56,6 +56,8 @@ app.set('trust proxy', 1);
 // Start background cron jobs
 startIcalScheduler();
 require('./services/paymentRecovery.service').startPaymentRecovery();
+require('./services/subscriptionLifecycle.service').startExpiryWorker();
+require('./services/recurringBilling.service').startRecovery();
 
 // Middleware
 app.use(morgan('tiny'));

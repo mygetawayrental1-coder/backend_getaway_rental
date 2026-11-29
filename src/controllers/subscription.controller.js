@@ -198,12 +198,13 @@ const deletePlan = async (req, res) => {
             });
         }
 
-        const [subCount, couponCount] = await Promise.all([
+        const [subCount, couponCount, recurringCount] = await Promise.all([
             prisma.userSubscription.count({ where: { planId: id } }),
             prisma.coupon.count({ where: { planId: id } }),
+            prisma.recurringAgreement.count({where:{planId:id}}),
         ]);
 
-        if (subCount > 0 || couponCount > 0) {
+        if (subCount > 0 || couponCount > 0 || recurringCount > 0) {
             const plan = await prisma.subscriptionPlan.update({
                 where: { id },
                 data: { status: 'Inactive' },
@@ -252,10 +253,12 @@ const getMySubscription = async (req, res) => {
     try {
         const userId = req.user.id;
 
-        const subscription = await prisma.userSubscription.findFirst({
+        const {activeWhere}=require('../services/billingPeriod.service');
+        const active=await prisma.userSubscription.findFirst({where:{userId,...activeWhere()},include:{plan:true,payment:true}});
+        const subscription = active || await prisma.userSubscription.findFirst({
             where: {
                 userId,
-                status: { in: ['ACTIVE', 'PENDING', 'COMPLETED'] },
+                status: { in: ['PENDING', 'COMPLETED'] },
             },
             orderBy: { createdAt: 'desc' },
             include: {
@@ -277,6 +280,24 @@ const getMySubscription = async (req, res) => {
     }
 };
 
+const previewPlanChange = async (req,res) => {
+    try {
+        const {previewChange} = require('../services/billingPeriod.service');
+        if (typeof req.body?.planId !== 'string' || !req.body.planId) return res.status(400).json({success:false,message:'Select a plan.'});
+        const result = await require('../services/checkoutEngine.service').locked(req.user.id, async tx => {
+            const sub=await tx.userSubscription.findFirst({where:{userId:req.user.id,status:'ACTIVE'},include:{plan:true}});
+            const plan=await tx.subscriptionPlan.findUnique({where:{id:req.body.planId}});
+            const billing=require('../services/billingPeriod.service');
+            if(!billing.enabled())return previewChange(sub,plan);
+            await require('../services/recurringBilling.service').assertNoBlockingAgreement(tx,req.user.id);
+            const q=billing.savedQuote(sub,plan);
+            await tx.userSubscription.update({where:{id:sub.id},data:{billingQuote:q}});
+            return {...q,available:true};
+        });
+        res.json({success:true,data:result});
+    } catch(err) {res.status(err.status||500).json({success:false,message:err.status?err.message:'Billing preview unavailable.'});}
+};
+
 // Admin manually assign or update subscription
 const adminAssignSubscription = async (req, res) => {
     try {
@@ -284,6 +305,7 @@ const adminAssignSubscription = async (req, res) => {
         const { planId, isCustom, customName, customMaxProperties } = req.body;
         const { locked } = require('../services/checkoutEngine.service');
         const sub = await locked(userId, async tx => {
+            await require('../services/recurringBilling.service').assertNoBlockingAgreement(tx,userId);
             const user = await tx.user.findUnique({ where: { id: userId } });
             if (!user || !user.isActive || user.role === 'ADMIN') throw Object.assign(new Error('Active customer required.'), { status: 400 });
             if (await tx.userSubscription.findFirst({ where: { userId, OR: [{ status: 'PENDING' }, { checkoutReviewReason: { not: null } }] } }))
@@ -308,10 +330,17 @@ const adminAssignSubscription = async (req, res) => {
 // Cancel subscription (Owner or Admin)
 const cancelSubscription = async (req, res) => {
     try {
+        const billing=require('../services/billingPeriod.service');
+        if(billing.enabled()){
+            const data=await require('../services/subscriptionLifecycle.service').cancel(req.user.id,req.body);
+            return res.json({success:true,message:data.status==='CANCELLED'?'Subscription cancelled.':'Cancellation scheduled.',data});
+        }
         const { locked } = require('../services/checkoutEngine.service');
         await locked(req.user.id, async tx => {
+            await require('../services/recurringBilling.service').assertNoBlockingAgreement(tx,req.user.id);
             const sub = await tx.userSubscription.findFirst({ where: { userId: req.user.id, status: 'ACTIVE' } });
             if (!sub) throw Object.assign(new Error('No active plan.'), { status: 404 });
+            if(await tx.userSubscription.findFirst({where:{userId:req.user.id,OR:[{status:'PENDING'},{checkoutReviewReason:{not:null}}]}}))throw Object.assign(new Error('Resolve the pending checkout first.'),{status:409});
             await tx.userSubscription.update({ where: { id: sub.id }, data: { status: 'CANCELLED' } });
             await tx.user.updateMany({ where: { id: req.user.id, role: 'OWNER' }, data: { role: 'END_USER' } });
         });
@@ -319,7 +348,16 @@ const cancelSubscription = async (req, res) => {
     } catch (err) { res.status(err.status || 500).json({ success: false, message: err.status ? err.message : 'Cancellation failed.' }); }
 };
 
+const billingConfig=async(req,res)=>{
+  try{const billing=require('../services/billingPeriod.service'),recurring=require('../services/recurringBilling.service');res.json({success:true,data:{enabled:billing.enabled(),recurringPlanIds:await recurring.availablePlanIds()}});}
+  catch(e){res.status(503).json({success:false,message:'Billing configuration unavailable.'});}
+};
+const lifecycleHandler=operation=>async(req,res)=>{try{const service=require('../services/subscriptionLifecycle.service');const data=await service[operation](req.user.id,req.body);res.json({success:true,data});}catch(err){res.status(err.status||500).json({success:false,message:err.status?err.message:'Subscription operation unavailable.'});}};
 module.exports = {
+    billingConfig,
+    billingOverview:lifecycleHandler('overview'),
+    scheduleDowngrade:lifecycleHandler('schedule'),
+    clearSchedule:lifecycleHandler('clearSchedule'),
     getAllPlans,
     getPlanById,
     createPlan,
@@ -329,4 +367,5 @@ module.exports = {
     getMySubscription,
     cancelSubscription,
     adminAssignSubscription,
+    previewPlanChange,
 };

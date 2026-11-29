@@ -1,4 +1,5 @@
 const prisma = require('../config/database');
+const {activeWhere}=require('./billingPeriod.service');
 const { normalizeSocialMediaUrls } = require('../utils/listingLinks');
 
 /** Active paid subscription for listing properties. */
@@ -8,7 +9,7 @@ async function getActiveSubscription(userId) {
     return prisma.userSubscription.findFirst({
         where: {
             userId,
-            status: 'ACTIVE',
+            ...activeWhere(),
         },
         include: {
             plan: true,
@@ -254,6 +255,7 @@ async function getSubscriptionSummary(userId) {
                   id: subscription.id,
                   status: subscription.status,
                   endDate: subscription.endDate,
+                  startDate:subscription.startDate,billingModel:subscription.billingModel,billingInterval:subscription.billingInterval,autoRenew:subscription.autoRenew,billingCancelAt:subscription.billingCancelAt,billingNextPlanId:subscription.billingNextPlanId,
                   planId: subscription.planId,
                   planName: subscription.plan.name,
                   maxProperties,
@@ -282,7 +284,7 @@ async function reconcileUserRole(userId) {
     return locked(userId, async tx => {
         const user = await tx.user.findUnique({ where: { id: userId }, select: { id: true, role: true } });
         if (!user || user.role === 'ADMIN') return user;
-        const subscription = await tx.userSubscription.findFirst({ where: { userId, status: 'ACTIVE' }, select: { id: true } });
+        const subscription = await tx.userSubscription.findFirst({ where: { userId, ...activeWhere() }, select: { id: true } });
         const desired = subscription ? 'OWNER' : 'END_USER';
         if (user.role === desired) return user;
         return tx.user.update({ where: { id: userId }, data: { role: desired }, select: { id: true, role: true } });
@@ -297,7 +299,7 @@ async function reconcileAllNonAdminRoles() {
             NOT: {
                 subscriptions: {
                     some: {
-                        status: 'ACTIVE',
+                        ...activeWhere(),
                     },
                 },
             },
@@ -310,7 +312,7 @@ async function reconcileAllNonAdminRoles() {
             role: 'END_USER',
             subscriptions: {
                 some: {
-                    status: 'ACTIVE',
+                    ...activeWhere(),
                 },
             },
         },

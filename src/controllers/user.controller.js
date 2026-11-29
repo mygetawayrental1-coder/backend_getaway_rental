@@ -230,6 +230,7 @@ const updateUser = async (req, res) => {
         const { locked } = require('../services/checkoutEngine.service');
         const user = await locked(id, async tx => {
             if (updateData.role || updateData.isActive === false) {
+                if(updateData.role)await require('../services/recurringBilling.service').assertNoBlockingAgreement(tx,id);
                 const pending = await tx.userSubscription.findFirst({ where: { userId: id, OR: [{ status: 'PENDING' }, { checkoutReviewReason: { not: null } }] } });
                 if (pending && updateData.role) throw Object.assign(new Error('Resolve the pending checkout before changing roles.'), { status: 409 });
                 if (updateData.role === 'END_USER') await tx.userSubscription.updateMany({ where: { userId: id, status: 'ACTIVE' }, data: { status: 'CANCELLED' } });
@@ -299,7 +300,7 @@ const deleteUser = async (req, res) => {
 
         const { locked } = require('../services/checkoutEngine.service');
         const deleted = await locked(id, async tx => {
-            if (await tx.payment.count({ where: { userId: id } }) || await tx.userSubscription.count({ where: { userId: id, status: 'PENDING' } })) return false;
+            if (await tx.payment.count({ where: { userId: id } }) || await tx.recurringAgreement.count({where:{userId:id}}) || await tx.userSubscription.count({ where: { userId: id, status: 'PENDING' } })) return false;
             await tx.user.delete({ where: { id } });
             return true;
         });

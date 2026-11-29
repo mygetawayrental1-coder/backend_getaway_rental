@@ -22,7 +22,7 @@ async function recoverPayments() {
     }
     const events = await prisma.payPalWebhookEvent.findMany({ where: { mode: getPayPalMode(), processedAt: null, nextAttemptAt: { lte: new Date() } }, take: 20, orderBy: [{ nextAttemptAt: 'asc' }, { createdAt: 'asc' }] });
     for (const event of events) {
-      try { await engine.finalize(event.orderId); await prisma.payPalWebhookEvent.update({ where: { id: event.id }, data: { processedAt: new Date() } }); }
+      try { const recurring=require('./recurringBilling.service');if(recurring.isRecurringEvent(event.eventType))await recurring.reconcileEvent(event.orderId,event.recurringSaleId,event.eventType);else await engine.finalize(event.orderId); await prisma.payPalWebhookEvent.update({ where: { id: event.id }, data: { processedAt: new Date() } }); }
       catch (err) {
         // Move an unresolved event to the tail for the next pass without deleting its identity.
         // Unknown orders and manual-review cases remain available for investigation.
