@@ -169,6 +169,7 @@ async function prepareOrder(userId, subscriptionId, options) {
     if (!sub || sub.status !== 'PENDING') throw error(409, 'Checkout is not pending.');
     ensureMode(sub);
     if (!reviewRecoverable(sub) || (sub.checkoutReviewReason && !sub.payment)) throw error(409, REVIEW);
+    if(await tx.userSubscription.findFirst({where:{userId,id:{not:sub.id},checkoutReviewReason:{not:null}}}))throw error(409,REVIEW);
     const user = await tx.user.findUnique({where:{id:userId}});
     if (!user?.isActive || user.role === 'ADMIN') throw error(403, 'An active customer account is required.');
     if (sub.payment) return sub;
@@ -297,6 +298,11 @@ async function activate(sub, payment, capture) {
     if (!current || !current.payment || current.payment.id !== payment.id) throw error(409, REVIEW);
     const other = await tx.userSubscription.findFirst({ where: { userId: sub.userId, status: 'ACTIVE', id: { not: sub.id } } });
     if (current.payment.status === 'refunded') throw Object.assign(error(409,'Payment refunded.'),{providerCode:'PAYMENT_REFUNDED'});
+    if(['PAYMENT_PARTIALLY_REFUNDED','PAYMENT_REVERSAL_REVIEW','REFUNDED_REPLACEMENT_CREDIT','PAYMENT_DISPUTE_REVIEW'].includes(current.checkoutReviewReason)){
+      // A completed capture cannot erase a financial exception or reactivate a disputed term.
+      await tx.payment.update({where:{id:payment.id},data:{status:'paid',paypalPaymentId:capture.id}});
+      return null;
+    }
     if(current.payment.status==='paid'&&current.payment.paypalPaymentId===capture.id&&!current.checkoutReviewReason){
       if(billing.isCurrent(current))return current.payment;
       if(['CANCELLED','EXPIRED'].includes(current.status)||current.status==='ACTIVE')throw Object.assign(error(409,'This payment was already processed.'),{providerCode:'PAYMENT_ALREADY_SETTLED'});
@@ -407,7 +413,7 @@ async function reconcileRefund(orderId,eventType){
     if(!fresh?.payment||fresh.payment.id!==payment.id||(fresh.payment.paypalPaymentId&&fresh.payment.paypalPaymentId!==capture.id))throw error(409,REVIEW);
     if(fresh.payment.status==='refunded')return {status:'refunded'};
     if(!full){
-      await tx.userSubscription.update({where:{id:sub.id},data:{checkoutReviewReason:partial?'PAYMENT_PARTIALLY_REFUNDED':'PAYMENT_REVERSAL_REVIEW',checkoutNextCheckAt:null}});
+      await tx.userSubscription.update({where:{id:sub.id},data:{checkoutReviewReason:fresh.checkoutReviewReason==='PAYMENT_DISPUTE_REVIEW'?'PAYMENT_DISPUTE_REVIEW':partial?'PAYMENT_PARTIALLY_REFUNDED':'PAYMENT_REVERSAL_REVIEW',checkoutNextCheckAt:null}});
       return {status:'review'};
     }
     await tx.payment.update({where:{id:payment.id},data:{status:'refunded',paypalPaymentId:capture.id}});

@@ -12,7 +12,7 @@ jest.mock('../../src/config/paypal', () => ({
   isPayPalConfigured: () => true
 }));
 jest.mock('../../src/services/paypalOrders.service', () => ({
-  create: jest.fn(), get: jest.fn(), capture: jest.fn()
+  create: jest.fn(), get: jest.fn(), capture: jest.fn(),call:jest.fn()
 }));
 
 jest.mock('../../src/services/paypalSubscriptions.service',()=>({
@@ -766,6 +766,19 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
       const e=await event('CHECKOUT.ORDER.APPROVED',{id:order.orderId});
       expect(await inbox.processEvent(e)).toBe(true);
       expect((await prisma.userSubscription.findUnique({where:{id:sub.id}})).status).toBe('CANCELLED');
+      expect(provider.capture).toHaveBeenCalledTimes(1);
+    });
+    test('verified dispute is matched to the correct capture and remains visible for review without recapturing',async()=>{
+      const {u,sub,order}=await paid();
+      const capture=orders.get(order.orderId).purchase_units[0].payments.captures[0];
+      const id='PP-D-'+randomUUID();
+      provider.call.mockResolvedValueOnce({dispute_id:id,status:'OPEN',disputed_transactions:[{seller_transaction_id:capture.id}]});
+      const e=await event('CUSTOMER.DISPUTE.CREATED',{dispute_id:id});
+      expect(await inbox.processEvent(e)).toBe(false);
+      expect(provider.call).toHaveBeenCalledWith('/v1/customer/disputes/'+id);
+      expect((await prisma.payPalWebhookEvent.findUnique({where:{id:e.id}})).lastErrorCode).toBe('DISPUTE_REVIEW_REQUIRED');
+      expect((await prisma.userSubscription.findUnique({where:{id:sub.id}})).checkoutReviewReason).toBe('PAYMENT_DISPUTE_REVIEW');
+      await expect(engine.finalize(order.orderId,u.id,'OWNER')).rejects.toMatchObject({status:409});
       expect(provider.capture).toHaveBeenCalledTimes(1);
     });
     test('event replay with changed identity is rejected and original row retained',async()=>{
