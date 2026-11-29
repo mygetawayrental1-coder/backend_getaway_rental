@@ -297,6 +297,7 @@ async function activate(sub, payment, capture) {
     const user = await tx.user.findUnique({ where: { id: sub.userId } });
     if (!current || !current.payment || current.payment.id !== payment.id) throw error(409, REVIEW);
     const other = await tx.userSubscription.findFirst({ where: { userId: sub.userId, status: 'ACTIVE', id: { not: sub.id } } });
+    if(current.payment.status==='reversed')throw Object.assign(error(409,'Payment reversed.'),{providerCode:'PAYMENT_ALREADY_SETTLED'});
     if (current.payment.status === 'refunded') throw Object.assign(error(409,'Payment refunded.'),{providerCode:'PAYMENT_REFUNDED'});
     if(['PAYMENT_PARTIALLY_REFUNDED','PAYMENT_REVERSAL_REVIEW','REFUNDED_REPLACEMENT_CREDIT','PAYMENT_DISPUTE_REVIEW'].includes(current.checkoutReviewReason)){
       // A completed capture cannot erase a financial exception or reactivate a disputed term.
@@ -337,6 +338,7 @@ async function finalize(orderId, actorUserId, actorRole, {allowCapture=true}={})
   if (actorUserId && actorRole !== 'ADMIN' && payment.userId !== actorUserId) throw error(404, 'Payment not found.');
   const sub = payment.subscription;
   ensureMode(sub);
+  if(payment.status==='reversed')throw Object.assign(error(409,'Payment reversed.'),{providerCode:'PAYMENT_ALREADY_SETTLED'});
   if (payment.status === 'refunded') throw Object.assign(error(409, 'Payment refunded.'),{providerCode:'PAYMENT_REFUNDED'});
   if (payment.status === 'paid' && billing.isCurrent(sub) && !sub.checkoutReviewReason) return payment;
   if (payment.status === 'paid' && (['CANCELLED','EXPIRED'].includes(sub.status)||(sub.status==='ACTIVE'&&!billing.isCurrent(sub))) && !sub.checkoutReviewReason) throw Object.assign(error(409, 'This payment was already processed. Its original subscription is no longer active.'),{providerCode:'PAYMENT_ALREADY_SETTLED'});
@@ -411,19 +413,19 @@ async function reconcileRefund(orderId,eventType){
   return locked(sub.userId,async tx=>{
     const fresh=await tx.userSubscription.findUnique({where:{id:sub.id},include});
     if(!fresh?.payment||fresh.payment.id!==payment.id||(fresh.payment.paypalPaymentId&&fresh.payment.paypalPaymentId!==capture.id))throw error(409,REVIEW);
-    if(fresh.payment.status==='refunded')return {status:'refunded'};
+    if(['refunded','reversed'].includes(fresh.payment.status))return {status:fresh.payment.status};
     if(!full){
       await tx.userSubscription.update({where:{id:sub.id},data:{checkoutReviewReason:fresh.checkoutReviewReason==='PAYMENT_DISPUTE_REVIEW'?'PAYMENT_DISPUTE_REVIEW':partial?'PAYMENT_PARTIALLY_REFUNDED':'PAYMENT_REVERSAL_REVIEW',checkoutNextCheckAt:null}});
       return {status:'review'};
     }
-    await tx.payment.update({where:{id:payment.id},data:{status:'refunded',paypalPaymentId:capture.id}});
+    await tx.payment.update({where:{id:payment.id},data:{status:'refunded',paypalPaymentId:capture.id,retainedMinor:0}});
     // A refund of a previous term may invalidate credit carried into a newer term;
     // never revoke unrelated paid access without a separate reconciliation.
     const successor=await tx.userSubscription.findFirst({where:{userId:sub.userId,billingReplacesId:sub.id,billingCreditMinor:{gt:0}}});
     if(fresh.checkoutCouponReserved&&fresh.couponId)await tx.coupon.updateMany({where:{id:fresh.couponId,usedCount:{gt:0}},data:{usedCount:{decrement:1}}});
     await tx.userSubscription.update({where:{id:sub.id},data:{
       ...(['ACTIVE','PENDING'].includes(fresh.status)?{status:'CANCELLED',billingEndedReason:'PAYMENT_REFUNDED'}:{}),
-      checkoutCouponReserved:false,checkoutReviewReason:successor?'REFUNDED_REPLACEMENT_CREDIT':null,checkoutNextCheckAt:null,
+      checkoutCouponReserved:false,checkoutReviewReason:fresh.checkoutReviewReason==='PAYMENT_DISPUTE_REVIEW'?'PAYMENT_DISPUTE_REVIEW':successor?'REFUNDED_REPLACEMENT_CREDIT':null,checkoutNextCheckAt:null,
       checkoutResolvedAt:now(),checkoutResolution:'PROVIDER_CONFIRMED_REFUND'
     }});
     const active=await tx.userSubscription.findFirst({where:{userId:sub.userId,...billing.activeWhere()}});

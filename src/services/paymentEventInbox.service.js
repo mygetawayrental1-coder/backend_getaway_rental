@@ -48,12 +48,14 @@ async function resolveOrder(ref){
   if(!order)throw error(409,'Unresolved capture reference.');
   return order;
 }
-async function reconcileDispute(ref){
+async function reconcileDispute(event){
+  const ref=event.orderId;
   const id=safeId(ref.slice('dispute:'.length));
   if(!id||id==='unknown')throw error(409,'Dispute reference unavailable.');
   const remote=await provider.call('/v1/customer/disputes/'+encodeURIComponent(id));
   if(remote?.dispute_id!==id||!Array.isArray(remote.disputed_transactions)||!remote.disputed_transactions.length)throw error(409,'Dispute identity requires review.');
   let matched=0;
+  const targets=[];
   for(const transaction of remote.disputed_transactions){
     const capture=safeId(transaction.seller_transaction_id);
     if(!capture)continue;
@@ -62,7 +64,11 @@ async function reconcileDispute(ref){
     if(payments.length+(sale?1:0)!==1)continue;
     if(sale){
       if(sale.agreement.mode!==getPayPalMode())continue;
+      const target='sale:'+sale.id;targets.push(target);
       await engine.locked(sale.agreement.userId,async tx=>{
+        const done=await tx.paymentReconciliation.findFirst({where:{target,mode:getPayPalMode(),eventIds:{has:event.id}}});
+        if(done)return;
+        await tx.payPalWebhookEvent.updateMany({where:{id:event.id,NOT:{reviewTargets:{has:target}}},data:{reviewTargets:{push:target}}});
         const fresh=await tx.recurringAgreement.findUnique({where:{id:sale.agreementId}});
         if(fresh&&!fresh.reviewReason)await tx.recurringAgreement.update({where:{id:fresh.id},data:{reviewReason:'PAYMENT_DISPUTE_REVIEW'}});
       });
@@ -70,7 +76,11 @@ async function reconcileDispute(ref){
     }else{
       const payment=payments[0],sub=payment.subscription;
       if(!sub||(sub.checkoutMode&&sub.checkoutMode!==getPayPalMode()))continue;
+      const target='checkout:'+sub.id;targets.push(target);
       await engine.locked(payment.userId,async tx=>{
+        const done=await tx.paymentReconciliation.findFirst({where:{target,mode:getPayPalMode(),eventIds:{has:event.id}}});
+        if(done)return;
+        await tx.payPalWebhookEvent.updateMany({where:{id:event.id,NOT:{reviewTargets:{has:target}}},data:{reviewTargets:{push:target}}});
         const fresh=await tx.userSubscription.findUnique({where:{id:sub.id}});
         if(fresh&&!fresh.checkoutReviewReason)await tx.userSubscription.update({where:{id:sub.id},data:{checkoutReviewReason:'PAYMENT_DISPUTE_REVIEW',checkoutNextCheckAt:null}});
       });
@@ -79,6 +89,7 @@ async function reconcileDispute(ref){
   }
   // A dispute decision alone is not proof of the actual net money movement.
   // Keep the case visible to administrators until a financial review is completed.
+  if(matched===remote.disputed_transactions.length&&remote.status==='RESOLVED'&&targets.length&&await prisma.paymentReconciliation.count({where:{mode:getPayPalMode(),eventIds:{has:event.id},target:{in:targets}}})>=new Set(targets).size)return;
   throw Object.assign(error(409,'Dispute requires merchant reconciliation.'),{providerCode:matched?'DISPUTE_REVIEW_REQUIRED':'DISPUTE_TRANSACTION_UNRESOLVED'});
 }
 async function processEvent(event){
@@ -90,7 +101,7 @@ async function processEvent(event){
   const claimed=await prisma.payPalWebhookEvent.updateMany({where:{id:event.id,processedAt:null,nextAttemptAt:event.nextAttemptAt},data:{nextAttemptAt:next,attempts:{increment:1}}});
   if(!claimed.count)return false;
   try{
-    if(disputeEvent(event.eventType))await reconcileDispute(event.orderId);
+    if(disputeEvent(event.eventType))await reconcileDispute(event);
     else if(recurring.isRecurringEvent(event.eventType)){
       let agreementId=event.orderId;
       if(agreementId.startsWith('unresolved:')&&event.recurringSaleId){
@@ -99,10 +110,23 @@ async function processEvent(event){
       }
       if(!agreementId||agreementId.startsWith('unresolved:'))throw error(409,'Unresolved recurring agreement.');
       await recurring.reconcileEvent(agreementId,event.recurringSaleId,event.eventType);
+      if(event.recurringSaleId&&['PAYMENT.SALE.REFUNDED','PAYMENT.SALE.REVERSED'].includes(event.eventType)){
+        const sale=await prisma.recurringSale.findUnique({where:{id:event.recurringSaleId},include:{agreement:true}});
+        if(sale&&sale.agreement.providerId===agreementId){const target='sale:'+sale.id;await engine.locked(sale.agreement.userId,async tx=>{
+          const done=await tx.paymentReconciliation.findFirst({where:{target,mode:getPayPalMode(),eventIds:{has:event.id}}});if(done)return;
+          await tx.payPalWebhookEvent.updateMany({where:{id:event.id,NOT:{reviewTargets:{has:target}}},data:{reviewTargets:{push:target}}});
+          await tx.recurringSale.update({where:{id:sale.id},data:{reviewedStatus:null}});
+          await tx.recurringAgreement.updateMany({where:{id:sale.agreementId,OR:[{reviewReason:null},{reviewReason:'RECURRING_PAYMENT_REVERSED'}]},data:{reviewReason:'RECURRING_PAYMENT_REVERSED'}});
+        });}
+      }
     }
     else{
       const order=await resolveOrder(event.orderId);
-      if(refundEvent(event.eventType))await engine.reconcileRefund(order,event.eventType);
+      if(refundEvent(event.eventType)){
+        const payment=await prisma.payment.findUnique({where:{paypalOrderId:order},select:{subscriptionId:true}});
+        if(payment?.subscriptionId){const target='checkout:'+payment.subscriptionId;await prisma.payPalWebhookEvent.updateMany({where:{id:event.id,NOT:{reviewTargets:{has:target}}},data:{reviewTargets:{push:target}}});}
+        await engine.reconcileRefund(order,event.eventType);
+      }
       else{
         try{await engine.finalize(order,undefined,undefined,{allowCapture:event.eventType==='CHECKOUT.ORDER.APPROVED'})}
         catch(e){

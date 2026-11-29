@@ -104,10 +104,11 @@ async function applySales(tx,a,remote,sales){
     if(prior&&(prior.agreementId!==a.id||prior.amountMinor!==data.amountMinor||prior.paidAt.getTime()!==data.paidAt.getTime())){review='TRANSACTION_ID_CONFLICT';continue;}
     if(prior&&['REFUNDED','REVERSED','PARTIALLY_REFUNDED'].includes(prior.status)&&data.status==='COMPLETED')continue;
     if(prior?.status==='COMPLETED'&&['PENDING','FAILED','DECLINED'].includes(data.status))continue;
-    await tx.recurringSale.upsert({where:{id:data.id},create:data,update:{status:data.status}});
+    await tx.recurringSale.upsert({where:{id:data.id},create:data,update:{status:data.status,...(prior&&prior.status!==data.status?{reviewedStatus:null}:{})}});
     const term=await tx.userSubscription.findUnique({where:{recurringSaleId:data.id}});
     if(['REFUNDED','REVERSED','PARTIALLY_REFUNDED'].includes(data.status)){
-      review='RECURRING_PAYMENT_REVERSED';
+      if(prior?.reviewedStatus===data.status&&prior.status===data.status)continue;
+      if(!review||review==='RECURRING_PAYMENT_REVERSED')review='RECURRING_PAYMENT_REVERSED';
       if(term&&['REFUNDED','REVERSED'].includes(data.status)&&term.status==='ACTIVE')await tx.userSubscription.update({where:{id:term.id},data:{status:'CANCELLED',billingEndedReason:'RECURRING_PAYMENT_REVERSED',autoRenew:false}});
       continue;
     }
