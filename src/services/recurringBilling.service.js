@@ -61,25 +61,29 @@ async function start(userId,{planId,expectedAmountMinor,consent}={}){
   return publicAgreement(await resume(agreement));
 }
 function checkMode(a){if(a.mode!==getPayPalMode())throw error(409,'Agreement belongs to another PayPal environment.');}
-async function resume(a){
+async function bindCandidate(a){
   checkMode(a);
-  if(a.providerId)return reconcile(a.providerId);
-  if(a.status!=='CREATING'||a.cancelRequestedAt||Date.now()-a.createdAt.getTime()>5*3600000){
-    await prisma.recurringAgreement.updateMany({where:{id:a.id,providerId:null},data:{reviewReason:'CREATE_OUTCOME_UNKNOWN'}});
-    throw error(409,'The previous subscription agreement requires reconciliation. Do not approve another agreement.');
+  if(a.providerId)return a;
+  // Retry only the original idempotent create, within its conservative retention window.
+  // This never authorizes a payment: the buyer still has to approve the agreement.
+  if(!['CREATING','CANCEL_REQUESTED'].includes(a.status)||Date.now()-a.createdAt.getTime()>5*3600000){
+    await prisma.recurringAgreement.updateMany({where:{id:a.id,providerId:null},data:{reviewReason:'CREATE_OUTCOME_UNKNOWN',nextCheckAt:new Date(Date.now()+DAY)}});
+    throw error(409,'The previous subscription agreement requires reconciliation. Contact support before approving another agreement.');
   }
   const created=await provider.create(a.requestBody,a.requestId);
-  if(typeof created?.id!=='string'||!created.id)throw error(503,'PayPal agreement reference unavailable.');
-  const remote=await provider.get(created.id);
-  if(remote.id!==created.id)throw error(409,'PayPal agreement mismatch.');
-  provider.validateAgreement(remote,a);
-  const url=approvalUrl(created)||approvalUrl(remote);
+  if(typeof created?.id!=='string'||!/^I-[A-Za-z0-9-]{1,100}$/.test(created.id))throw error(503,'PayPal agreement reference unavailable.');
+  // Save the candidate before a second network request. It is not exposed for approval
+  // until the authoritative details endpoint confirms the local agreement identity.
   return lock(a.userId,async tx=>{
     const fresh=await tx.recurringAgreement.findUnique({where:{id:a.id}});
-    if(!fresh||fresh.cancelRequestedAt||fresh.providerId&&fresh.providerId!==remote.id)throw error(409,'Recurring agreement changed. Contact support.');
+    if(!fresh||fresh.requestId!==a.requestId||(fresh.providerId&&fresh.providerId!==created.id)||terminal.includes(fresh.status))throw error(409,'Recurring agreement changed. Contact support.');
     if(fresh.providerId)return fresh;
-    return tx.recurringAgreement.update({where:{id:a.id},data:{providerId:remote.id,status:'APPROVAL_PENDING',providerStatus:remote.status,approvalUrl:url||null}});
+    return tx.recurringAgreement.update({where:{id:a.id},data:{providerId:created.id,approvalUrl:approvalUrl(created)||null}});
   });
+}
+async function resume(a){
+  const bound=await bindCandidate(a);
+  return reconcile(bound.providerId,{expectedAgreementId:bound.id});
 }
 async function findBound(remote){
   const a=await prisma.recurringAgreement.findUnique({where:{id:typeof remote.custom_id==='string'?remote.custom_id:''}});
@@ -127,11 +131,12 @@ async function applySales(tx,a,remote,sales){
   await tx.user.updateMany({where:{id:a.userId,role:{in:['OWNER','END_USER']}},data:{role:active?'OWNER':'END_USER'}});
   return review;
 }
-async function reconcile(providerId,{saleId}={}){
+async function reconcile(providerId,{saleId,expectedAgreementId}={}){
   if(typeof providerId!=='string'||!providerId)throw error(400,'Recurring agreement reference required.');
   const remote=await provider.get(providerId);
   if(remote.id!==providerId)throw error(409,'PayPal agreement mismatch.');
   const a=await findBound(remote),now=new Date();
+  if(expectedAgreementId&&a.id!==expectedAgreementId)throw error(409,'Recurring agreement identity requires review.');
   // Bounded, overlapping transaction scans. Do not move the cursor when a request fails.
   const knownSale=saleId?await prisma.recurringSale.findFirst({where:{id:saleId,agreementId:a.id}}):null;
   const historical=!!knownSale&&knownSale.paidAt.getTime()<a.scanFrom.getTime()-DAY;
@@ -170,24 +175,24 @@ async function cancel(userId,id){
     if(!row)throw error(404,'Recurring agreement not found.');
     checkMode(row);
     if(terminal.includes(row.status))return row;
-    if(!row.providerId)throw error(409,'Recover the agreement reference before cancellation.');
     return tx.recurringAgreement.update({where:{id},data:{cancelRequestedAt:row.cancelRequestedAt||new Date(),status:'CANCEL_REQUESTED'}});
   });
   if(terminal.includes(a.status))return publicAgreement(a);
+  a=await bindCandidate(a);
   const remote=await provider.get(a.providerId);provider.validateAgreement(remote,a);
   if(!terminal.includes(remote.status))await provider.cancel(a.providerId);
-  a=await reconcile(a.providerId);
+  a=await reconcile(a.providerId,{expectedAgreementId:a.id});
   return publicAgreement(a);
 }
 let running=false;
 async function recoverRecurring(){
   if(running||!isPayPalConfigured())return;running=true;
   try{
-    const rows=await prisma.recurringAgreement.findMany({where:{mode:getPayPalMode(),nextCheckAt:{lte:new Date()},providerId:{not:null},OR:[{status:{notIn:terminal}},{reviewReason:{not:null}},{providerTerminalAt:{gte:new Date(Date.now()-30*DAY)}}]},take:20,orderBy:{nextCheckAt:'asc'}});
+    const rows=await prisma.recurringAgreement.findMany({where:{mode:getPayPalMode(),nextCheckAt:{lte:new Date()},AND:[{OR:[{providerId:{not:null}},{createdAt:{gte:new Date(Date.now()-5*3600000)},status:{in:['CREATING','CANCEL_REQUESTED']}}]},{OR:[{status:{notIn:terminal}},{reviewReason:{not:null}},{providerTerminalAt:{gte:new Date(Date.now()-30*DAY)}}]}]},take:20,orderBy:{nextCheckAt:'asc'}});
     for(const a of rows){
       const claim=await prisma.recurringAgreement.updateMany({where:{id:a.id,nextCheckAt:a.nextCheckAt},data:{nextCheckAt:new Date(Date.now()+5*60000)}});
       if(!claim.count)continue;
-      try{if(a.cancelRequestedAt&&!terminal.includes(a.status))await cancel(a.userId,a.id);else await reconcile(a.providerId);}
+      try{if(a.cancelRequestedAt&&!terminal.includes(a.status))await cancel(a.userId,a.id);else await resume(a);}
       catch(e){console.warn('[recurring-recovery]',e.code||e.status||e.name);}
     }
   }finally{running=false;}

@@ -520,6 +520,31 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
       const v=await user();await expect(service.verify(v.id,a.id)).rejects.toMatchObject({status:404});
       await expect(service.cancel(v.id,a.id)).rejects.toMatchObject({status:404});
     });
+    test('provider reference survives details outage; retry cannot create another agreement',async()=>{
+      const {u,args}=await fixture();
+      pp.get.mockRejectedValueOnce(Object.assign(new Error('Details unavailable'),{status:503}));
+      await expect(service.start(u.id,args)).rejects.toMatchObject({status:503});
+      const saved=await service.currentAgreement(u.id);
+      expect(saved.providerId).toBe(remote.id);
+      expect(service.publicAgreement(saved).approvalUrl).toBeNull();
+      const result=await service.verify(u.id,saved.id);
+      expect(result.approvalUrl).toMatch(/sandbox\.paypal\.com/);
+      expect(pp.create).toHaveBeenCalledTimes(1);
+    });
+    test('cancel interrupted creation uses the same provider request id and releases only after confirmation',async()=>{
+      const {u,p,args}=await fixture();
+      pp.create.mockRejectedValueOnce(Object.assign(new Error('Create outcome unknown'),{status:503}));
+      await expect(service.start(u.id,args)).rejects.toMatchObject({status:503});
+      const saved=await service.currentAgreement(u.id);
+      expect(saved.providerId).toBeNull();
+      await expect(engine.startCheckout(u.id,{planId:p.id})).rejects.toMatchObject({status:409});
+      const cancelled=await service.cancel(u.id,saved.id);
+      expect(cancelled.status).toBe('CANCELLED');
+      expect(pp.create.mock.calls[0][1]).toBe(pp.create.mock.calls[1][1]);
+      expect(await service.currentAgreement(u.id)).toBeNull();
+      expect(await prisma.userSubscription.count({where:{userId:u.id}})).toBe(0);
+      expect((await engine.startCheckout(u.id,{planId:p.id})).status).toBe('PENDING');
+    });
     test('verified sale activates once, renewal extends one period, cancellation preserves paid access',async()=>{
       const {u,args}=await fixture(),a=await service.start(u.id,args);
       remote.status='ACTIVE';sales=[sale()];

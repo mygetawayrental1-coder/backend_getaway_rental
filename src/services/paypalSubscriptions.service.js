@@ -2,7 +2,7 @@ const {call}=require('./paypalOrders.service');
 const {error,minor}=require('./checkoutPolicy');
 const id=v=>encodeURIComponent(v);
 function validatePlan(plan,expected){
-  const c=plan.billing_cycles?.[0],pref=plan.payment_preferences||{};
+  const c=plan?.billing_cycles?.[0],pref=plan?.payment_preferences||{};
   const price=c?.pricing_scheme?.fixed_price;
   if(!plan||plan.id!==expected.providerPlanId||plan.status!=='ACTIVE'||plan.billing_cycles?.length!==1||
      c.tenure_type!=='REGULAR'||c.total_cycles!==0||c.frequency?.interval_unit!==expected.interval||c.frequency?.interval_count!==1||
