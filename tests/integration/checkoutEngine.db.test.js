@@ -626,4 +626,84 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
     expect(provider.capture).toHaveBeenCalledTimes(1);
   });
 
+  describe('Section 2 plan entitlements and publication lifecycle',()=>{
+    const ent=require('../../src/services/propertyEntitlements.service');
+    const access=require('../../src/services/subscriptionAccess.service');
+    let priorFlag;
+    beforeEach(()=>{priorFlag=process.env.V21_ENTITLEMENTS_ENABLED;process.env.V21_ENTITLEMENTS_ENABLED='true'});
+    afterEach(()=>{if(priorFlag===undefined)delete process.env.V21_ENTITLEMENTS_ENABLED;else process.env.V21_ENTITLEMENTS_ENABLED=priorFlag});
+    async function listing(u,name,status='Active'){
+      return prisma.property.create({data:{ownerId:u.id,propertyName:name,location:'CI City',status,images:JSON.stringify(['1','2','3','4','5','6']),icalUrls:JSON.stringify({airbnb:'https://example.test/a',vrbo:'https://example.test/b'}),personalWebsiteUrl:'https://example.test',socialMediaUrls:JSON.stringify({facebook:'https://facebook.com/test'}),virtualTourUrl:'https://youtube.com/watch?v=test',cityClassified:true,isFeatured:true}});
+    }
+    async function fixture(){
+      const u=await user(),high=await plan(0),low=await plan(0);
+      await prisma.subscriptionPlan.update({where:{id:high.id},data:{maxProperties:3,maxPhotos:20,maxCalendarSyncs:2,personalWebsiteLink:true,socialMediaLinks:true,virtualTourLink:true,cityClassifiedListing:true,homepageFeaturedListing:true}});
+      await prisma.subscriptionPlan.update({where:{id:low.id},data:{maxProperties:1,maxPhotos:5,maxCalendarSyncs:1,bookingManagement:false,supportType:'EMAIL'}});
+      const sub=await engine.startCheckout(u.id,{planId:high.id});
+      const a=await listing(u,'First'),b=await listing(u,'Second'),c=await listing(u,'Suspended','Inactive');
+      return {u,high,low,sub,a,b,c};
+    }
+    test('downgrade hides excess listings and premium features without erasing stored data; upgrade restores eligible listings only',async()=>{
+      const {u,high,low,sub,a,b,c}=await fixture();
+      expect(await prisma.property.count({where:ent.publicWhere({ownerId:u.id})})).toBe(2);
+      await prisma.userSubscription.update({where:{id:sub.id},data:{planId:low.id}});
+      expect(await prisma.property.count({where:ent.publicWhere({ownerId:u.id})})).toBe(1);
+      await ent.chooseListings(u.id,[b.id]);
+      expect(await prisma.property.count({where:ent.publicWhere({id:a.id})})).toBe(0);
+      const [visible]=await ent.publicRows([await prisma.property.findUnique({where:{id:b.id}})]);
+      expect(visible).toMatchObject({id:b.id,images:['1','2','3','4','5'],personalWebsiteUrl:null,socialMediaUrls:null,virtualTourUrl:null,cityClassified:false,isFeatured:false});
+      expect(visible.icalUrls).toBeUndefined();
+      const saved=await prisma.property.findUnique({where:{id:b.id}});
+      expect(JSON.parse(saved.images)).toHaveLength(6);
+      expect(saved.personalWebsiteUrl).toBe('https://example.test');
+      expect(await prisma.property.count({where:ent.publicWhere({ownerId:u.id},'homepageFeaturedListing')})).toBe(0);
+      await expect(ent.assertCalendar(b.id,'vrbo','https://example.test/b')).rejects.toMatchObject({status:403});
+      await ent.assertCalendar(b.id,'airbnb','https://example.test/a');
+      await expect(ent.assertNewBooking(b.id)).rejects.toMatchObject({status:404});
+      expect((await access.assertListingPayload(u.id,{personalWebsiteUrl:'https://new.test'})).allowed).toBe(false);
+      expect((await access.assertListingPayload(u.id,ent.changedPayload(saved,{images:saved.images,personalWebsiteUrl:saved.personalWebsiteUrl}))).allowed).toBe(true);
+      await prisma.userSubscription.update({where:{id:sub.id},data:{planId:high.id}});
+      expect(await prisma.property.count({where:ent.publicWhere({ownerId:u.id})})).toBe(2);
+      expect(await prisma.property.count({where:ent.publicWhere({id:c.id})})).toBe(0);
+      expect((await ent.publicRows([saved]))[0].personalWebsiteUrl).toBe('https://example.test');
+    });
+    test('cancel and repurchase hide and restore listings but preserve administrator and owner suspension',async()=>{
+      const {u,high,sub,a,b,c}=await fixture();
+      await ent.setPublication(u.id,b.id,false);
+      await prisma.userSubscription.update({where:{id:sub.id},data:{status:'CANCELLED'}});
+      expect(await prisma.property.count({where:ent.publicWhere({ownerId:u.id})})).toBe(0);
+      expect(await prisma.property.count({where:{ownerId:u.id}})).toBe(3);
+      await engine.startCheckout(u.id,{planId:high.id});
+      expect(await prisma.property.count({where:ent.publicWhere({ownerId:u.id})})).toBe(1);
+      expect(await prisma.property.count({where:ent.publicWhere({id:a.id})})).toBe(1);
+      await expect(ent.setPublication(u.id,c.id,true)).rejects.toMatchObject({status:409});
+      await ent.setPublication(u.id,b.id,true);
+      expect(await prisma.property.count({where:ent.publicWhere({ownerId:u.id})})).toBe(2);
+    });
+    test('public reads stop immediately at expiry even before reconciliation; foreign listing selection rejected',async()=>{
+      const {u,sub,a,b}=await fixture(),v=await user(),p=await plan(0);
+      await engine.startCheckout(v.id,{planId:p.id});
+      await expect(ent.chooseListings(v.id,[a.id])).rejects.toMatchObject({status:400});
+      const start=new Date(Date.now()-35*86400000),end=new Date(Date.now()-1000);
+      await prisma.userSubscription.update({where:{id:sub.id},data:{billingModel:'PREPAID',billingInterval:'MONTH',billingPaidMinor:0,startDate:start,endDate:end}});
+      expect(await prisma.property.count({where:ent.publicWhere({id:{in:[a.id,b.id]}})})).toBe(0);
+      const summary=await access.getSubscriptionSummary(u.id);
+      expect(summary).toMatchObject({hasActiveSubscription:false,savedListingCount:3,entitlementMode:true});
+    });
+    test('expired host can view and complete existing stay but cannot create new host bookings or access another owner booking',async()=>{
+      const {u,sub,a}=await fixture(),v=await user();
+      const booking=await prisma.booking.create({data:{propertyId:a.id,guestName:'Guest',guestEmail:'guest@example.test',checkin:new Date('2027-01-01'),checkout:new Date('2027-01-03'),nights:2,nightlyRate:100,totalAmount:200,status:'CONFIRMED'}});
+      await prisma.userSubscription.update({where:{id:sub.id},data:{status:'CANCELLED'}});
+      await prisma.user.update({where:{id:u.id},data:{role:'END_USER'}});
+      const app=require('express')();app.use(require('express').json());app.use('/bookings',require('../../src/routes/booking.routes'));
+      const auth=(req,id)=>req.set('Authorization','Bearer '+id);
+      const mine=await auth(request(app).get('/bookings/owner/orders'),u.id);
+      expect(mine.status).toBe(200);expect(mine.body.data.some(x=>x.id===booking.id)).toBe(true);
+      expect((await auth(request(app).patch('/bookings/'+booking.id+'/ongoing'),v.id)).status).toBe(403);
+      expect((await auth(request(app).patch('/bookings/'+booking.id+'/ongoing'),u.id)).status).toBe(200);
+      expect((await auth(request(app).patch('/bookings/'+booking.id+'/complete'),u.id)).status).toBe(200);
+      expect((await prisma.booking.findUnique({where:{id:booking.id}})).status).toBe('COMPLETED');
+    });
+  });
+
 });

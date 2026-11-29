@@ -392,6 +392,7 @@ const createBooking = async (req, res) => {
  */
 const getOwnerBookings = async (req, res) => {
     try {
+        if(req.user.role==='END_USER'&&!entitlement.enabled())return res.status(403).json({success:false,message:'Owner access required.'});
         const { status, page, limit, sort } = req.query;
         const pagination = getPagination(page, limit);
 
@@ -588,6 +589,7 @@ async function loadBookingForOwnerAction(id, user) {
     if (!booking) {
         return { error: { status: 404, message: 'Booking not found.' } };
     }
+    if(user.role==='END_USER'&&(!entitlement.enabled()||!['CONFIRMED','ONGOING','COMPLETED','CANCELLED'].includes(booking.status)))return {error:{status:403,message:'Only existing confirmed booking obligations are available.'}};
     if (user.role !== 'ADMIN' && !isPropertyOwner(booking, user)) {
         return { error: { status: 403, message: 'Only the property owner can perform this action.' } };
     }

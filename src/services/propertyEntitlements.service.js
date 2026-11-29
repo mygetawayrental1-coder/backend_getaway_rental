@@ -6,7 +6,7 @@ function publicWhere(extra={},feature){
   if(!enabled())return {AND:[{status:'Active'},extra]};
   const active=activeWhere();
   if(feature)active.plan={is:{[feature]:true}};
-  return {AND:[extra,{status:'Active',listingPausedByPlan:false,owner:{is:{isActive:true,OR:[{role:'ADMIN'},{subscriptions:{some:active}}]}}}]};
+  return {AND:[extra,{status:'Active',ownerPublicationPaused:false,listingPausedByPlan:false,owner:{is:{isActive:true,OR:[{role:'ADMIN'},{subscriptions:{some:active}}]}}}]};
 }
 async function assertPublic(id,tx=prisma,feature){
   const property=await tx.property.findFirst({where:publicWhere({id},feature)});
@@ -67,7 +67,7 @@ async function chooseListings(userId,ids){
     const ent=await getEntitlements(userId,tx);
     if(!ent||ent.admin)throw error(403,'An active hosting plan is required.');
     if(ids.length>ent.maxProperties)throw error(400,'Selection exceeds your plan listing limit.');
-    const rows=await tx.property.findMany({where:{ownerId:userId,status:'Active'},select:{id:true}});
+    const rows=await tx.property.findMany({where:{ownerId:userId,status:'Active',ownerPublicationPaused:false},select:{id:true}});
     if(ids.some(id=>!rows.some(p=>p.id===id)))throw error(400,'Only your eligible listings can be selected.');
     if(ids.length!==Math.min(rows.length,ent.maxProperties))throw error(400,'Select exactly the number of listings available under your plan.');
     await tx.property.updateMany({where:{ownerId:userId,listingPriority:{not:0}},data:{listingPriority:0}});
@@ -85,7 +85,7 @@ async function assertCalendar(propertyId,source,url,tx=prisma){
   if(!property)throw error(404,'Property not found.');
   const ent=await getEntitlements(property.ownerId,tx);
   const allowed=allowedCalendars(property,ent);
-  if(!ent||property.status!=='Active'||property.listingPausedByPlan||(!ent.admin&&allowed[source]!==url))throw error(403,'This calendar connection is paused or not included in your plan.');
+  if(!ent||property.status!=='Active'||property.ownerPublicationPaused||property.listingPausedByPlan||(!ent.admin&&allowed[source]!==url))throw error(403,'This calendar connection is paused or not included in your plan.');
 }
 function changedPayload(previous,next){
   const same=(a,b)=>JSON.stringify(decoded(a,a))===JSON.stringify(decoded(b,b));
@@ -100,4 +100,21 @@ async function assertOwnerMutation(userId,tx=prisma){
   if(!enabled())return;
   if(!await getEntitlements(userId,tx))throw error(403,'An active hosting plan is required.');
 }
-module.exports={enabled,publicWhere,assertPublic,getEntitlements,allowedCalendars,project,publicRows,chooseListings,assertNewBooking,assertCalendar,changedPayload,assertOwnerMutation};
+async function setPublication(userId,id,publish){
+  if(!enabled())throw error(503,'Publication controls are not enabled.');
+  if(typeof publish!=='boolean'||typeof id!=='string')throw error(400,'Confirm whether to publish the listing.');
+  return require('./checkoutEngine.service').locked(userId,async tx=>{
+    const ent=await getEntitlements(userId,tx);
+    if(!ent||ent.admin)throw error(403,'An active hosting plan is required.');
+    const row=await tx.property.findFirst({where:{id,ownerId:userId}});
+    if(!row)throw error(404,'Listing not found.');
+    if(row.status!=='Active')throw error(409,'Only an administrator can change this listing moderation status.');
+    if(publish&&row.ownerPublicationPaused){
+      const count=await tx.property.count({where:{ownerId:userId,status:'Active',listingPausedByPlan:false,ownerPublicationPaused:false}});
+      if(count>=ent.maxProperties)throw error(409,'Your listing limit is reached. Pause another listing or upgrade.');
+    }
+    await tx.property.update({where:{id},data:{ownerPublicationPaused:!publish}});
+    return tx.property.findUnique({where:{id}});
+  });
+}
+module.exports={setPublication,enabled,publicWhere,assertPublic,getEntitlements,allowedCalendars,project,publicRows,chooseListings,assertNewBooking,assertCalendar,changedPayload,assertOwnerMutation};

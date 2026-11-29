@@ -760,6 +760,7 @@ const getPropertyById = async (req, res) => {
 /** Owner dashboard — only the signed-in user's properties. */
 const getMyProperties = async (req, res) => {
     try {
+        if(req.user.role==='END_USER'&&!entitlement.enabled())return res.status(403).json({success:false,message:'Owner access required.'});
         const { page, limit, status, search } = req.query;
         const pagination = getPagination(page, limit);
 
@@ -1327,12 +1328,16 @@ const toggleFeatured = async (req, res) => {
     }
 };
 
+const setPublication=async(req,res)=>{
+    try {const row=await entitlement.setPublication(req.user.id,req.params.id,req.body.publish);res.json({success:true,data:formatPropertyResponse(row)});}
+    catch(e){res.status(e.status||500).json({success:false,message:e.status?e.message:'Unable to change publication.'});}
+};
 const selectListings=async(req,res)=>{
     try {const rows=await entitlement.chooseListings(req.user.id,req.body.ids);res.json({success:true,data:formatPropertiesResponse(rows)});}
     catch(e){res.status(e.status||500).json({success:false,message:e.status?e.message:'Unable to save listing selection.'});}
 };
 module.exports = {
-    selectListings,
+    selectListings,setPublication,
     createProperty,
     getAllProperties,
     getMyProperties,

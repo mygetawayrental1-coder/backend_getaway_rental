@@ -14,12 +14,13 @@ router.all('/fetch-property-by-location', propertyController.getPropertiesByLoca
 
 // Owner dashboard — OWNER only (plan purchase upgrades END_USER → OWNER)
 router.post('/publication-selection',authenticate,requireRole(ROLES.OWNER),propertyController.selectListings);
-router.get('/mine', authenticate, requireRole(ROLES.OWNER, ROLES.ADMIN), propertyController.getMyProperties);
+router.get('/mine', authenticate, requireRole(ROLES.OWNER, ROLES.ADMIN,ROLES.END_USER), propertyController.getMyProperties);
 router.post('/create-property', authenticate, requireRole(ROLES.OWNER, ROLES.ADMIN), uploadMultiple, handleUploadError, propertyController.createProperty);
 router.post('/fetch-property-by-email', authenticate, requireRole(ROLES.OWNER, ROLES.ADMIN), propertyController.getPropertiesByEmail);
 router.get('/fetch-property-by-email/:email', authenticate, requireRole(ROLES.OWNER, ROLES.ADMIN), propertyController.getPropertiesByEmail);
 
 // ——— Parameterized routes ———
+router.patch('/:id/publication',authenticate,requireRole(ROLES.OWNER),propertyController.setPublication);
 router.patch('/:id/toggle-featured', authenticate, requireRole(ROLES.ADMIN), propertyController.toggleFeatured);
 router.get('/:id/availability', propertyController.getAvailability);
 router.get('/:id', optionalAuth, propertyController.getPropertyById);
