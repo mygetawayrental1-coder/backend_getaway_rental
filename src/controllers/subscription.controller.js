@@ -5,6 +5,7 @@ const { validateCouponForPlan, applyCoupon } = require('./coupon.controller');
 const { reconcileUserRole } = require('../services/subscriptionAccess.service');
 const { serializePlanForApi } = require('../utils/listingLinks');
 const { isPayPalConfigured } = require('../config/paypal');
+const {validatePlan}=require('../services/adminPlanValidation.service');
 
 function parseOptionalIntOrNull(value) {
     if (value === undefined) return undefined;
@@ -22,9 +23,6 @@ function entitlementFieldsFromBody(body) {
     if (body.maxCalendarSyncs !== undefined) {
         data.maxCalendarSyncs = parseOptionalIntOrNull(body.maxCalendarSyncs);
     }
-    if (body.maxDescriptionLength !== undefined) {
-        data.maxDescriptionLength = parseOptionalIntOrNull(body.maxDescriptionLength);
-    }
     if (body.bookingManagement !== undefined) {
         data.bookingManagement = body.bookingManagement === true || body.bookingManagement === 'true';
     }
@@ -38,8 +36,6 @@ function entitlementFieldsFromBody(body) {
         'cityClassifiedListing',
         'virtualTourLink',
         'homepageFeaturedListing',
-        'unlimitedTextDescription',
-        'unlimitedDescription',
     ]) {
         if (body[key] !== undefined) {
             data[key] = body[key] === true || body[key] === 'true' || body[key] === 1;
@@ -110,6 +106,7 @@ const createPlan = async (req, res) => {
     try {
         const { name, price, specialPrice, duration, features, status, maxProperties } = req.body;
 
+        validatePlan(req.body);
         const plan = await prisma.subscriptionPlan.create({
             data: {
                 name,
@@ -129,6 +126,7 @@ const createPlan = async (req, res) => {
             data: serializePlanForApi(plan, parseJsonField),
         });
     } catch (error) {
+        if(error.status)return res.status(error.status).json({success:false,message:error.message});
         console.error('Create plan error:', error);
         res.status(500).json({
             success: false,
@@ -151,6 +149,7 @@ const updatePlan = async (req, res) => {
             });
         }
 
+        validatePlan(req.body,existing);
         const updateData = {
             ...entitlementFieldsFromBody(req.body),
         };
@@ -175,6 +174,7 @@ const updatePlan = async (req, res) => {
             data: serializePlanForApi(plan, parseJsonField),
         });
     } catch (error) {
+        if(error.status)return res.status(error.status).json({success:false,message:error.message});
         console.error('Update plan error:', error);
         res.status(500).json({
             success: false,
