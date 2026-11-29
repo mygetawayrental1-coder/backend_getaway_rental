@@ -202,4 +202,31 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
     }
   });
 
+  test('missing PayPal order is routed to review without cancelling or recapturing', async () => {
+    const {u,sub,order}=await checkout();
+    provider.get.mockRejectedValueOnce(Object.assign(new Error('Not found'),{providerStatus:404}));
+    await expect(engine.createOrder(u.id,sub.id,{})).rejects.toMatchObject({status:409,providerCode:'PAYPAL_ORDER_NOT_FOUND'});
+    const saved=await prisma.userSubscription.findUnique({where:{id:sub.id}});
+    expect(saved.status).toBe('PENDING');
+    expect(saved.checkoutReviewReason).toBe('PAYPAL_ORDER_NOT_FOUND');
+    expect((await prisma.payment.findUnique({where:{subscriptionId:sub.id}})).paypalOrderId).toBe(order.orderId);
+    expect(provider.create).toHaveBeenCalledTimes(1);
+    expect(provider.capture).not.toHaveBeenCalled();
+  });
+  test('legacy voided order can be cancelled without deleting financial history', async () => {
+    const {u,sub,order}=await checkout();
+    await prisma.userSubscription.update({where:{id:sub.id},data:{checkoutAmountMinor:null,checkoutMode:null,checkoutStartedAt:null,checkoutRequestId:null}});
+    orders.get(order.orderId).status='VOIDED';
+    await engine.cancelCheckout(u.id,sub.id);
+    expect((await prisma.userSubscription.findUnique({where:{id:sub.id}})).status).toBe('CANCELLED');
+    expect((await prisma.payment.findUnique({where:{subscriptionId:sub.id}})).paypalOrderId).toBe(order.orderId);
+    expect(provider.capture).not.toHaveBeenCalled();
+  });
+  test('temporary PayPal outage preserves a resumable checkout', async () => {
+    const {u,sub}=await checkout();
+    provider.get.mockRejectedValueOnce(Object.assign(new Error('Unavailable'),{providerStatus:503,status:503}));
+    await expect(engine.createOrder(u.id,sub.id,{})).rejects.toMatchObject({status:503});
+    expect((await prisma.userSubscription.findUnique({where:{id:sub.id}})).checkoutReviewReason).toBeNull();
+  });
+
 });

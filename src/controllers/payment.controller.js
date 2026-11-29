@@ -12,7 +12,7 @@ const createPayPalOrderForSubscription = ({ userId, subscriptionId, ...options }
 const finalizePayPalOrder = (orderId, { actorUserId, actorRole } = {}) => engine.finalize(orderId, actorUserId, actorRole);
 function fail(res, err) {
     const status = err.status || (['P2034','P2002'].includes(err.code) ? 409 : 503);
-    return res.status(status).json({ success: false, message: err.status ? err.message : 'Payment status temporarily unavailable. Do not pay again.' });
+    return res.status(status).json({ success: false, message: err.status ? err.message : 'Payment status temporarily unavailable. Do not pay again.', ...(err.providerCode ? { code: err.providerCode } : {}) });
 }
 const createOrder = async (req, res) => {
     try { res.json({ success: true, data: await engine.createOrder(req.user.id, req.body.subscriptionId, req.body) }); }
