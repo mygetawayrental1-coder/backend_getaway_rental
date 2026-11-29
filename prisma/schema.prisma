@@ -510,6 +510,10 @@ model UserSubscription {
   checkoutReviewReason String?
   checkoutNextCheckAt DateTime?
   checkoutAttempts Int @default(0)
+  // Null means historical terms; do not infer paid periods retroactively.
+  billingModel String?
+  billingInterval String?
+  billingPaidMinor Int?
   checkoutResolvedAt DateTime?
   checkoutResolution String?
   checkoutResolvedBy String?

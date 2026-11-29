@@ -277,6 +277,19 @@ const getMySubscription = async (req, res) => {
     }
 };
 
+const previewPlanChange = async (req,res) => {
+    try {
+        const {previewChange} = require('../services/billingPeriod.service');
+        if (typeof req.body?.planId !== 'string' || !req.body.planId) return res.status(400).json({success:false,message:'Select a plan.'});
+        const result = await require('../services/checkoutEngine.service').locked(req.user.id, async tx => {
+            const sub=await tx.userSubscription.findFirst({where:{userId:req.user.id,status:'ACTIVE'},include:{plan:true}});
+            const plan=await tx.subscriptionPlan.findUnique({where:{id:req.body.planId}});
+            return previewChange(sub,plan);
+        });
+        res.json({success:true,data:result});
+    } catch(err) {res.status(err.status||500).json({success:false,message:err.status?err.message:'Billing preview unavailable.'});}
+};
+
 // Admin manually assign or update subscription
 const adminAssignSubscription = async (req, res) => {
     try {
@@ -329,4 +342,5 @@ module.exports = {
     getMySubscription,
     cancelSubscription,
     adminAssignSubscription,
+    previewPlanChange,
 };
