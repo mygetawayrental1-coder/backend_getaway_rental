@@ -29,6 +29,9 @@ router.post('/', authenticate, requireRole(ROLES.END_USER, ROLES.OWNER, ROLES.AD
 router.post('/subscribe', authenticate, requireRole(ROLES.END_USER, ROLES.OWNER, ROLES.ADMIN), subscriptionController.subscribe);
 router.get('/my', authenticate, requireRole(ROLES.END_USER, ROLES.OWNER, ROLES.ADMIN), subscriptionController.getMySubscription);
 router.get('/my-subscription', authenticate, requireRole(ROLES.END_USER, ROLES.OWNER, ROLES.ADMIN), subscriptionController.getMySubscription);
+router.get('/billing', authenticate, requireRole(ROLES.END_USER,ROLES.OWNER),subscriptionController.billingOverview);
+router.post('/schedule-change', authenticate, requireRole(ROLES.OWNER),subscriptionController.scheduleDowngrade);
+router.post('/clear-schedule', authenticate, requireRole(ROLES.OWNER),subscriptionController.clearSchedule);
 router.post('/change-preview', authenticate, requireRole(ROLES.OWNER), subscriptionController.previewPlanChange);
 router.post('/cancel', authenticate, requireRole(ROLES.OWNER, ROLES.ADMIN), subscriptionController.cancelSubscription);
 

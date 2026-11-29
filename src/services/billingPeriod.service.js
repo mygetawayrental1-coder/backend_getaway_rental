@@ -56,4 +56,30 @@ function newTerms(plan, paidMinor, at=new Date()) {
   const startDate=asDate(at), billingInterval=interval(plan.duration);
   return {billingModel:PREPAID,billingInterval,billingPaidMinor:paidMinor,startDate,endDate:periodEnd(startDate,billingInterval),autoRenew:false};
 }
-module.exports={LEGACY,PREPAID,interval,periodEnd,isCurrent,unusedCreditMinor,previewChange,newTerms};
+function enabled() { return process.env.V21_PREPAID_BILLING_ENABLED === 'true'; }
+const activeWhere = (at=new Date()) => ({status:'ACTIVE',OR:[{billingModel:null},{billingModel:PREPAID,endDate:{gt:at}}]});
+function assertEnabled() {if(!enabled())throw error(503,'Subscription changes are not enabled yet.');}
+function comparePlans(current,target) {
+  const limits=['maxProperties','maxPhotos','maxCalendarSyncs'];
+  const features=['bookingManagement','personalWebsiteLink','socialMediaLinks','cityClassifiedListing','virtualTourLink','homepageFeaturedListing'];
+  const rank={NONE:0,EMAIL:1,TICKET:2};
+  let gain=false,loss=false;
+  const compare=(a,b)=>{if(b>a)gain=true;if(b<a)loss=true;};
+  for(const k of limits)compare(current[k]??Infinity,target[k]??Infinity);
+  for(const k of features)compare(Number(!!current[k]),Number(!!target[k]));
+  compare(rank[current.supportType]??0,rank[target.supportType]??0);
+  return loss?'DOWNGRADE':gain?'UPGRADE':'CHANGE';
+}
+function executableQuote(sub, plan, at=new Date()) {
+  if(!isCurrent(sub,at))throw error(409,'Your previous plan is no longer active. Choose a new plan.');
+  if(!plan || plan.status!=='Active')throw error(404,'Plan is unavailable.');
+  if(sub.planId===plan.id)throw error(409,'Your current plan is already active. Renew when the period ends.');
+  const cadence=interval(plan.duration);
+  const kind=comparePlans(sub.plan,plan);
+  const priceMinor=quoteMinor(plan,null);
+  const legacy=sub.billingModel!==PREPAID;
+  if(!legacy && kind==='DOWNGRADE')return {kind,action:'SCHEDULE',targetPlanId:plan.id,interval:cadence,amountMinor:0,priceMinor,creditMinor:0,currency:'USD',effectiveAt:sub.endDate,requiresLegacyConsent:false};
+  const creditMinor=legacy?0:Math.min(priceMinor,unusedCreditMinor(sub,at));
+  return {kind,action:'REPLACE',targetPlanId:plan.id,interval:cadence,priceMinor,creditMinor,amountMinor:priceMinor-creditMinor,currency:'USD',requiresLegacyConsent:legacy};
+}
+module.exports={LEGACY,PREPAID,interval,periodEnd,isCurrent,unusedCreditMinor,previewChange,newTerms,enabled,activeWhere,assertEnabled,comparePlans,executableQuote};

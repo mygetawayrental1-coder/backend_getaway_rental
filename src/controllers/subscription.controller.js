@@ -252,10 +252,12 @@ const getMySubscription = async (req, res) => {
     try {
         const userId = req.user.id;
 
-        const subscription = await prisma.userSubscription.findFirst({
+        const {activeWhere}=require('../services/billingPeriod.service');
+        const active=await prisma.userSubscription.findFirst({where:{userId,...activeWhere()},include:{plan:true,payment:true}});
+        const subscription = active || await prisma.userSubscription.findFirst({
             where: {
                 userId,
-                status: { in: ['ACTIVE', 'PENDING', 'COMPLETED'] },
+                status: { in: ['PENDING', 'COMPLETED'] },
             },
             orderBy: { createdAt: 'desc' },
             include: {
@@ -284,7 +286,9 @@ const previewPlanChange = async (req,res) => {
         const result = await require('../services/checkoutEngine.service').locked(req.user.id, async tx => {
             const sub=await tx.userSubscription.findFirst({where:{userId:req.user.id,status:'ACTIVE'},include:{plan:true}});
             const plan=await tx.subscriptionPlan.findUnique({where:{id:req.body.planId}});
-            return previewChange(sub,plan);
+            const billing=require('../services/billingPeriod.service');
+            if(!billing.enabled())return previewChange(sub,plan);
+            return {...billing.executableQuote(sub,plan),sourceSubscriptionId:sub.id,available:true};
         });
         res.json({success:true,data:result});
     } catch(err) {res.status(err.status||500).json({success:false,message:err.status?err.message:'Billing preview unavailable.'});}
@@ -321,6 +325,11 @@ const adminAssignSubscription = async (req, res) => {
 // Cancel subscription (Owner or Admin)
 const cancelSubscription = async (req, res) => {
     try {
+        const billing=require('../services/billingPeriod.service');
+        if(billing.enabled()){
+            const data=await require('../services/subscriptionLifecycle.service').cancel(req.user.id,req.body);
+            return res.json({success:true,message:data.status==='CANCELLED'?'Subscription cancelled.':'Cancellation scheduled.',data});
+        }
         const { locked } = require('../services/checkoutEngine.service');
         await locked(req.user.id, async tx => {
             const sub = await tx.userSubscription.findFirst({ where: { userId: req.user.id, status: 'ACTIVE' } });
@@ -332,7 +341,11 @@ const cancelSubscription = async (req, res) => {
     } catch (err) { res.status(err.status || 500).json({ success: false, message: err.status ? err.message : 'Cancellation failed.' }); }
 };
 
+const lifecycleHandler=operation=>async(req,res)=>{try{const service=require('../services/subscriptionLifecycle.service');const data=await service[operation](req.user.id,req.body);res.json({success:true,data});}catch(err){res.status(err.status||500).json({success:false,message:err.status?err.message:'Subscription operation unavailable.'});}};
 module.exports = {
+    billingOverview:lifecycleHandler('overview'),
+    scheduleDowngrade:lifecycleHandler('schedule'),
+    clearSchedule:lifecycleHandler('clearSchedule'),
     getAllPlans,
     getPlanById,
     createPlan,
