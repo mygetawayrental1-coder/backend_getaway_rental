@@ -523,6 +523,7 @@ model UserSubscription {
   billingNextPlanId String?
   billingEndedReason String?
   billingQuote Json?
+  billingReminderAt DateTime?
   recurringAgreementId String?
   recurringSaleId String? @unique
   recurringAgreement RecurringAgreement? @relation(fields:[recurringAgreementId],references:[id],onDelete:Restrict)
@@ -1071,6 +1072,7 @@ model PayPalWebhookEvent {
   mode String
   orderId String
   eventType String
+  recurringSaleId String?
   processedAt DateTime?
   nextAttemptAt DateTime @default(now())
   createdAt DateTime @default(now())
@@ -1095,6 +1097,7 @@ model RecurringAgreement {
   consentAt DateTime
   cancelRequestedAt DateTime?
   providerStatus String?
+  providerTerminalAt DateTime?
   reviewReason String?
   approvalUrl String?
   scanFrom DateTime

@@ -4,7 +4,7 @@ const id=v=>encodeURIComponent(v);
 function validatePlan(plan,expected){
   const c=plan.billing_cycles?.[0],pref=plan.payment_preferences||{};
   const price=c?.pricing_scheme?.fixed_price;
-  if(plan.id!==expected.providerPlanId||plan.status!=='ACTIVE'||plan.billing_cycles?.length!==1||
+  if(!plan||plan.id!==expected.providerPlanId||plan.status!=='ACTIVE'||plan.billing_cycles?.length!==1||
      c.tenure_type!=='REGULAR'||c.total_cycles!==0||c.frequency?.interval_unit!==expected.interval||c.frequency?.interval_count!==1||
      price?.currency_code!=='USD'||minor(price.value)!==expected.amountMinor||
      pref.auto_bill_outstanding!==false||pref.payment_failure_threshold!==1||

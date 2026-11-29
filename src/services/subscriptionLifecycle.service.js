@@ -9,6 +9,15 @@ async function expireInTransaction(tx,userId,at=new Date()){
   if(changed.count && !(await tx.userSubscription.findFirst({where:{userId,...billing.activeWhere(at)}})))await tx.user.updateMany({where:{id:userId,role:'OWNER'},data:{role:'END_USER'}});
   return changed.count;
 }
+async function expiryReminders(at=new Date()){
+  const rows=await prisma.userSubscription.findMany({where:{status:'ACTIVE',billingModel:{in:['PREPAID','RECURRING']},endDate:{gt:at,lte:new Date(at.getTime()+7*86400000)},billingReminderAt:null},select:{id:true,userId:true},orderBy:{endDate:'asc'},take:100});
+  for(const row of rows)await lock(row.userId,async tx=>{
+    const fresh=await tx.userSubscription.findUnique({where:{id:row.id}});
+    if(!fresh||fresh.status!=='ACTIVE'||fresh.billingReminderAt||fresh.endDate<=at||fresh.endDate>new Date(at.getTime()+7*86400000))return;
+    await tx.notification.create({data:{userId:row.userId,type:'subscription_expiring',title:'Subscription period ending soon',body:fresh.autoRenew?'Your current paid period is ending soon. Check automatic renewal status.':'Your current paid period is ending soon. Review your renewal options.',data:JSON.stringify({subscriptionId:fresh.id,endDate:fresh.endDate.toISOString()})}});
+    await tx.userSubscription.update({where:{id:fresh.id},data:{billingReminderAt:at}});
+  });
+}
 async function expireDue(at=new Date()){
   const rows=await prisma.userSubscription.findMany({where:{status:'ACTIVE',billingModel:{in:['PREPAID','RECURRING']},endDate:{lte:at}},select:{userId:true},orderBy:{endDate:'asc'},take:100});
   for(const row of rows)await lock(row.userId,tx=>expireInTransaction(tx,row.userId,at));
@@ -66,7 +75,7 @@ async function overview(userId){
 let running=false;
 function startExpiryWorker(){
   if(!billing.enabled()||process.env.NODE_ENV==='test')return;
-  const tick=async()=>{if(running)return;running=true;try{await expireDue();}catch(e){console.warn('[billing-expiry]',e.code||e.name);}finally{running=false;}};
+  const tick=async()=>{if(running)return;running=true;try{await expireDue();await expiryReminders();}catch(e){console.warn('[billing-expiry]',e.code||e.name);}finally{running=false;}};
   const timer=setInterval(tick,60000);timer.unref();void tick();
 }
-module.exports={expireInTransaction,expireDue,schedule,cancel,clearSchedule,overview,startExpiryWorker};
+module.exports={expiryReminders,expireInTransaction,expireDue,schedule,cancel,clearSchedule,overview,startExpiryWorker};
