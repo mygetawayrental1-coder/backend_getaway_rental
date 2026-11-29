@@ -3,7 +3,10 @@ const billing=require('./billingPeriod.service');
 const {error}=require('./checkoutPolicy');
 const plan={select:{name:true,duration:true}};
 const termFields={id:true,status:true,createdAt:true,startDate:true,endDate:true,billingModel:true,billingInterval:true,billingEndedReason:true,checkoutPlanSnapshot:true,checkoutReviewReason:true,plan:true};
-const minor=v=>Number.isSafeInteger(Math.round(v*100))&&Number.isFinite(v)&&v>=0?Math.round(v*100):null;
+const minor=v=>typeof v==='number'&&Number.isFinite(v)&&v>=0&&Number.isSafeInteger(Math.round(v*100))?Math.round(v*100):null;
+const validMinor=v=>Number.isSafeInteger(v)&&v>=0;
+const reference=v=>typeof v==='string'&&v.trim().length>0;
+function retained(value,gross,fallback){if(!validMinor(gross))return null;const n=value??fallback;return validMinor(n)&&n<=gross?n:null;}
 const name=t=>typeof t?.checkoutPlanSnapshot?.name==='string'?t.checkoutPlanSnapshot.name:t?.plan?.name||'Subscription';
 const finalOrder=s=>['paid','refunded','reversed'].includes(s);
 const finalSale=s=>['COMPLETED','REFUNDED','REVERSED','PARTIALLY_REFUNDED'].includes(s);
@@ -11,12 +14,12 @@ function term(t){
  return {id:t.id,planName:name(t),status:t.status==='ACTIVE'&&!billing.isCurrent(t)?'EXPIRED':t.status,createdAt:t.createdAt,startDate:t.status==='PENDING'?null:t.startDate,endDate:t.billingModel&&t.status!=='PENDING'?t.endDate:null,billingModel:t.billingModel,billingInterval:t.billingInterval,reviewRequired:!!t.checkoutReviewReason};
 }
 function order(p){
- const gross=minor(p.amount),verified=!!p.paypalPaymentId&&finalOrder(p.status)&&gross!==null;
- return {id:p.id,planName:name(p.subscription),status:p.status,createdAt:p.createdAt,amountMinor:gross,currency:p.currency,reference:verified?p.paypalPaymentId:null,receiptAvailable:verified,reviewRequired:!!p.subscription?.checkoutReviewReason,retainedMinor:!verified||p.subscription?.checkoutReviewReason?null:p.retainedMinor??(p.status==='paid'?gross:0)};
+ const gross=minor(p.amount),verified=reference(p.paypalPaymentId)&&finalOrder(p.status)&&gross!==null;
+ return {id:p.id,planName:name(p.subscription),status:p.status,createdAt:p.createdAt,amountMinor:gross,currency:p.currency,reference:verified?p.paypalPaymentId:null,receiptAvailable:verified,reviewRequired:!!p.subscription?.checkoutReviewReason,retainedMinor:!verified||p.subscription?.checkoutReviewReason?null:retained(p.retainedMinor,gross,p.status==='paid'?gross:0)};
 }
 function sale(s){
- const verified=finalSale(s.status);
- return {id:s.id,planName:s.agreement.plan.name,status:s.status,createdAt:s.paidAt,amountMinor:s.amountMinor,currency:'USD',reference:verified?s.id:null,receiptAvailable:verified,reviewRequired:!!s.agreement.reviewReason,retainedMinor:!verified||s.agreement.reviewReason?null:s.retainedMinor??(s.status==='COMPLETED'?s.amountMinor:['REFUNDED','REVERSED'].includes(s.status)?0:null)};
+ const verified=finalSale(s.status)&&reference(s.id)&&validMinor(s.amountMinor);
+ return {id:s.id,planName:s.agreement.plan.name,status:s.status,createdAt:s.paidAt,amountMinor:s.amountMinor,currency:'USD',reference:verified?s.id:null,receiptAvailable:verified,reviewRequired:!!s.agreement.reviewReason,retainedMinor:!verified||s.agreement.reviewReason?null:retained(s.retainedMinor,s.amountMinor,s.status==='COMPLETED'?s.amountMinor:['REFUNDED','REVERSED'].includes(s.status)?0:null)};
 }
 function positive(v,d,max){if(v===undefined)return d;if(typeof v!=='string'||!/^\d+$/.test(v)||!Number.isSafeInteger(Number(v))||Number(v)<1||Number(v)>max)throw error(400,'Invalid history pagination.');return Number(v);}
 async function history(userId,query={}){
