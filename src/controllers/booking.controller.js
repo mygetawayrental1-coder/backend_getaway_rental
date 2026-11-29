@@ -18,6 +18,7 @@ const {
 } = require('../utils/stayAvailability');
 
 const BLOCKING_STATUSES = BLOCKING_BOOKING_STATUSES;
+const {stayDates,party,capacity,publicConflicts}=require('../services/guestBookingValidation.service');
 
 function parseDates(checkin, checkout) {
     return {
@@ -181,7 +182,7 @@ const checkAvailability = async (req, res) => {
             });
         }
 
-        const { checkinDate, checkoutDate } = parseDates(checkin, checkout);
+        const { checkinDate, checkoutDate } = stayDates(checkin, checkout);
         const dateError = validateDateRange(checkinDate, checkoutDate);
         if (dateError) {
             return res.status(400).json({ success: false, message: dateError });
@@ -192,7 +193,9 @@ const checkAvailability = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Property not found.' });
         }
 
+        if(req.body.guests!=null)capacity(party(req.body).guests,property.guests);
         const stay = await findStayConflicts(property.id, checkinDate, checkoutDate);
+        const safe=publicConflicts(stay);
         const available = !hasConflicts(stay);
         const nightlyRate = property.nightlyRate || property.minRate || 0;
         const weekendRate = property.weekendRate || null;
@@ -210,10 +213,10 @@ const checkAvailability = async (req, res) => {
             message: available
                 ? 'Property is available for booking.'
                 : conflictMessage(stay),
-            blockedDates: stay.blockedDates,
-            conflicts: stay.bookings,
-            icalConflicts: stay.icalEvents,
-            acceptedRequestConflicts: stay.acceptedRequests,
+            blockedDates: safe.blockedDates,
+            conflicts: safe.bookings,
+            icalConflicts: safe.icalEvents,
+            acceptedRequestConflicts: safe.acceptedRequests,
             data: {
                 propertyId: property.id,
                 propertyName: property.propertyName,
@@ -227,6 +230,7 @@ const checkAvailability = async (req, res) => {
             },
         });
     } catch (error) {
+        if(error.status)return res.status(error.status).json({success:false,message:error.message});
         console.error('Check availability error:', error);
         res.status(500).json({ success: false, message: 'Failed to check availability.' });
     }
@@ -261,7 +265,7 @@ const createBooking = async (req, res) => {
             });
         }
 
-        const { checkinDate, checkoutDate } = parseDates(checkin, checkout);
+        const { checkinDate, checkoutDate } = stayDates(checkin, checkout);
         const dateError = validateDateRange(checkinDate, checkoutDate);
         if (dateError) {
             return res.status(400).json({ success: false, message: dateError });
@@ -291,12 +295,17 @@ const createBooking = async (req, res) => {
         const nights = quote.nights;
         const totalAmount = quote.subtotal;
 
+        const guestParty=party({guests});
+        capacity(guestParty.guests,property.guests);
         const guestClerkId = req.user?.id || null;
 
         let booking;
         try {
             booking = await prisma.$transaction(async (tx) => {
                 await entitlement.assertNewBooking(property.id,tx);
+                const current=await tx.property.findUnique({where:{id:property.id},select:{guests:true,status:true}});
+                if(!current||current.status!=='Active')throw Object.assign(Error('Property is no longer available.'),{status:409});
+                capacity(guestParty.guests,current.guests);
                 const stay = await findStayConflicts(
                     property.id,
                     checkinDate,
@@ -314,7 +323,7 @@ const createBooking = async (req, res) => {
                         guestClerkId,
                         checkin: checkinDate,
                         checkout: checkoutDate,
-                        guests: parseInt(guests, 10) || 1,
+                        guests: guestParty.guests,
                         nights,
                         nightlyRate,
                         weekendRate,
@@ -353,7 +362,7 @@ const createBooking = async (req, res) => {
             return res.status(409).json({
                 success: false,
                 message: conflictMessage(booking.conflict),
-                conflicts: booking.conflict,
+                conflicts: publicConflicts(booking.conflict),
             });
         }
         booking = booking?.created;

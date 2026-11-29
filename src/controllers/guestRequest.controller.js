@@ -24,6 +24,8 @@ const {
 const icalService = require('../services/ical.service');
 const { getCheckoutConfig } = require('./checkoutField.controller');
 
+const {stayDates,party:validateParty,capacity,publicConflicts}=require('../services/guestBookingValidation.service');
+
 const PENDING_REQUEST_STATUSES = ['NEW', 'VIEWED', 'CONTACTED'];
 
 function startOfDay(value) {
@@ -163,7 +165,8 @@ const createGuestRequest = async (req, res) => {
             captchaCode,
         } = req.body;
 
-        const party = normalizeGuestParty({ guests, adults, children, pets });
+        const party = validateParty({ guests, adults, children, pets });
+        const dates=stayDates(checkin,checkout,{optional:true});
 
         if (!(await verifyCaptcha(captchaId, captchaCode))) {
             return res.status(400).json({ success: false, message: 'Invalid or expired security code.' });
@@ -261,11 +264,12 @@ const createGuestRequest = async (req, res) => {
                 return res.status(409).json({
                     success: false,
                     message: conflictMessage(conflicts),
-                    conflicts,
+                    conflicts:publicConflicts(conflicts),
                 });
             }
         }
 
+        capacity(party.guests,property.guests);
         const maxGuests = Number(property.guests) || 0;
         if (maxGuests > 0 && party.guests > maxGuests) {
             return res.status(400).json({
@@ -356,6 +360,10 @@ const createGuestRequest = async (req, res) => {
 
         const createRequest=async tx=>{
             await entitlement.assertNewBooking(property.id,tx);
+            const current=await tx.property.findUnique({where:{id:property.id},select:{guests:true,status:true}});
+            if(!current||current.status!=='Active')throw Object.assign(Error('Property is no longer available.'),{status:409});
+            capacity(party.guests,current.guests);
+            if(dates){const conflicts=await findStayConflicts(property.id,dates.checkinDate,dates.checkoutDate,{tx});if(hasConflicts(conflicts))throw Object.assign(Error(conflictMessage(conflicts)),{status:409});}
             return tx.guestRequest.create({
             data: {
                 propertyId: property.id,
@@ -363,8 +371,8 @@ const createGuestRequest = async (req, res) => {
                 email: guestEmail,
                 phone,
                 message: messageWithQuote,
-                checkin: checkin ? new Date(checkin) : null,
-                checkout: checkout ? new Date(checkout) : null,
+                checkin: dates?.checkinDate??null,
+                checkout: dates?.checkoutDate??null,
                 guests: party.guests,
                 adults: party.adults,
                 children: party.children,
@@ -440,6 +448,8 @@ const createGuestRequest = async (req, res) => {
             data: guestRequest,
         });
     } catch (error) {
+        if(error.status)return res.status(error.status).json({success:false,message:error.message});
+        if(error.code==='P2034')return res.status(409).json({success:false,message:'Availability changed. Please try again.'});
         console.error('Create guest request error:', error);
         res.status(500).json({
             success: false,
@@ -616,6 +626,8 @@ const updateGuestRequestStatus = async (req, res) => {
         }
 
         const previousStatus = request.status;
+        if(previousStatus==='ACCEPTED'&&status!=='ACCEPTED')return res.status(409).json({success:false,message:'Manage the confirmed reservation from Bookings instead.'});
+        if(status==='ACCEPTED'&&previousStatus==='ACCEPTED')return res.json({success:true,message:'Request already accepted.',data:request});
         let updated;
 
         const mailData = {
@@ -642,6 +654,8 @@ const updateGuestRequestStatus = async (req, res) => {
 
             const checkin = startOfDay(request.checkin);
             const checkout = startOfDay(request.checkout);
+            const invalid=require('../utils/stayAvailability').validateDateRange(checkin,checkout);
+            if(invalid)return res.status(400).json({success:false,message:invalid});
             const nightlyRate = request.property.nightlyRate || 0;
             const weekendRate = request.property.weekendRate || null;
             const quote = calculateStayQuote({
@@ -667,10 +681,12 @@ const updateGuestRequestStatus = async (req, res) => {
                         return { conflict: conflicts };
                     }
 
-                    const reqRow = await tx.guestRequest.update({
-                        where: { id },
-                        data: { status },
-                    });
+                    const current=await tx.property.findUnique({where:{id:request.propertyId},select:{guests:true,status:true}});
+                    if(!current||current.status!=='Active')throw Object.assign(Error('Property is no longer available.'),{status:409});
+                    capacity(request.guests,current.guests);
+                    const changed=await tx.guestRequest.updateMany({where:{id,status:previousStatus},data:{status}});
+                    if(changed.count!==1)throw Object.assign(Error('Request status changed. Refresh and retry.'),{status:409});
+                    const reqRow=await tx.guestRequest.findUnique({where:{id}});
 
                     const booking = await tx.booking.create({
                         data: {
@@ -737,7 +753,7 @@ const updateGuestRequestStatus = async (req, res) => {
 
                 if (overlappingPending.length > 0) {
                     await prisma.guestRequest.updateMany({
-                        where: { id: { in: overlappingPending.map((r) => r.id) } },
+                        where: { id: { in: overlappingPending.map((r) => r.id) }, status: {in:PENDING_REQUEST_STATUSES} },
                         data: { status: 'REJECTED' },
                     });
 
@@ -772,6 +788,7 @@ const updateGuestRequestStatus = async (req, res) => {
                     console.error('Acceptance email failed:', emailError.message);
                 }
             } catch (bookingErr) {
+                if(bookingErr.status)return res.status(bookingErr.status).json({success:false,message:bookingErr.message});
                 if (bookingErr.code === 'P2034') {
                     return res.status(409).json({
                         success: false,
