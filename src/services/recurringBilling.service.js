@@ -26,6 +26,11 @@ function mapping(planId){
   if(typeof v!=='string'||!/^P-[A-Z0-9]+$/.test(v))throw error(409,'Automatic renewal is unavailable for this plan.');
   return v;
 }
+async function availablePlanIds(){
+  if(!enabled())return [];
+  const plans=await prisma.subscriptionPlan.findMany({where:{status:'Active'}});
+  return plans.filter(p=>{try{mapping(p.id);billing.interval(p.duration);return quoteMinor(p,null)>0;}catch{return false;}}).map(p=>p.id);
+}
 async function start(userId,{planId,expectedAmountMinor,consent}={}){
   if(!enabled())throw error(503,'Automatic renewal is not enabled.');
   if(consent!==true||typeof planId!=='string'||!Number.isInteger(expectedAmountMinor)||expectedAmountMinor<=0)throw error(400,'Confirm the recurring price and automatic renewal consent.');
@@ -202,4 +207,4 @@ async function reconcileEvent(providerId,saleId,eventType){
   }
   return agreement;
 }
-module.exports={reconcileEvent,enabled,assertNoBlockingAgreement,currentAgreement,publicAgreement,start,verify,cancel,reconcile,recoverRecurring,startRecovery,isRecurringEvent};
+module.exports={availablePlanIds,reconcileEvent,enabled,assertNoBlockingAgreement,currentAgreement,publicAgreement,start,verify,cancel,reconcile,recoverRecurring,startRecovery,isRecurringEvent};

@@ -14,6 +14,7 @@ const couponLimiter = rateLimit({
 });
 
 // Public routes
+router.get('/billing-config',subscriptionController.billingConfig);
 router.get('/plans', subscriptionController.getAllPlans);
 router.get('/plans/:id', subscriptionController.getPlanById);
 router.post('/validate-coupon', couponLimiter, optionalAuth, couponController.validateCoupon);

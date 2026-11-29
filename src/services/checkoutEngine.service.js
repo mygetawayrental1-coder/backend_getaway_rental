@@ -39,6 +39,8 @@ async function locked(userId, fn) {
 
 async function startCheckout(userId, { planId, couponId, couponCode, code, expectedAmountMinor, billingAction, sourceSubscriptionId, acceptLegacyReplacement, expectedCreditMinor, quoteId }) {
   if (typeof planId !== 'string' || !planId) throw error(400, 'Select a plan.');
+  if(billingAction!==undefined&&!['REPLACE','RENEW'].includes(billingAction))throw error(400,'Unsupported billing action.');
+  if(billingAction&&!billing.enabled())throw error(503,'Subscription changes are not enabled yet.');
   const old = await currentCheckout(userId);
   if (old?.status === 'PENDING' && Date.now()-old.createdAt.getTime() >= CHECKOUT_TTL_MS) await expireCheckout(old.id, userId);
   return locked(userId, async tx => {

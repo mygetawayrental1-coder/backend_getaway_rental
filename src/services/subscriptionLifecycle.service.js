@@ -70,7 +70,7 @@ async function overview(userId){
   const due=!!current && current.billingModel==='PREPAID' && !current.billingCancelAt && current.endDate.getTime()-Date.now()<=7*86400000;
   const recurring=require('./recurringBilling.service');
   const agreement=await recurring.currentAgreement(userId);
-  return {enabled:billing.enabled(),current,renewalDue:due,scheduledPlan:next,renewalMode:agreement?'PAYPAL_RECURRING':'MANUAL_PREPAID',canAutoRenew:recurring.enabled(),agreement:recurring.publicAgreement(agreement),latestExpired:current?null:latest};
+  return {enabled:billing.enabled(),current,renewalDue:due,scheduledPlan:next,renewalMode:agreement?'PAYPAL_RECURRING':'MANUAL_PREPAID',canAutoRenew:recurring.enabled(),recurringPlanIds:await recurring.availablePlanIds(),agreement:recurring.publicAgreement(agreement),latestExpired:current?null:latest};
 }
 let running=false;
 function startExpiryWorker(){

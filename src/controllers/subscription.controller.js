@@ -348,8 +348,13 @@ const cancelSubscription = async (req, res) => {
     } catch (err) { res.status(err.status || 500).json({ success: false, message: err.status ? err.message : 'Cancellation failed.' }); }
 };
 
+const billingConfig=async(req,res)=>{
+  try{const billing=require('../services/billingPeriod.service'),recurring=require('../services/recurringBilling.service');res.json({success:true,data:{enabled:billing.enabled(),recurringPlanIds:await recurring.availablePlanIds()}});}
+  catch(e){res.status(503).json({success:false,message:'Billing configuration unavailable.'});}
+};
 const lifecycleHandler=operation=>async(req,res)=>{try{const service=require('../services/subscriptionLifecycle.service');const data=await service[operation](req.user.id,req.body);res.json({success:true,data});}catch(err){res.status(err.status||500).json({success:false,message:err.status?err.message:'Subscription operation unavailable.'});}};
 module.exports = {
+    billingConfig,
     billingOverview:lifecycleHandler('overview'),
     scheduleDowngrade:lifecycleHandler('schedule'),
     clearSchedule:lifecycleHandler('clearSchedule'),
