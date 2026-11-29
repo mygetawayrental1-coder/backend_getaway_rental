@@ -1,4 +1,5 @@
 const prisma = require('../config/database');
+const entitlement=require('../services/propertyEntitlements.service');
 const { multerFileToPublicPath } = require('../config/storage');
 const icalService = require('../services/ical.service');
 const { verifyCaptcha } = require('./captcha.controller');
@@ -104,6 +105,7 @@ const getAvailability = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Property not found.' });
         }
 
+        if(entitlement.enabled()&&!(await prisma.property.findFirst({where:entitlement.publicWhere({id:property.id}),select:{id:true}})))return res.status(404).json({success:false,message:'Property not found.'});
         const [ownerBlocks, bookingBlocks, acceptedRequests, icalBlocks] = await Promise.all([
             prisma.propertyAvailability.findMany({
                 where: {
@@ -648,9 +650,10 @@ const getAllProperties = async (req, res) => {
             where.status = 'Active';
         }
 
+        const filter=(!isAdmin&&req.user?.role!=='OWNER')?entitlement.publicWhere(where):where;
         const [properties, total] = await Promise.all([
             prisma.property.findMany({
-                where,
+                where:filter,
                 skip: pagination.skip,
                 take: pagination.take,
                 orderBy: { createdAt: 'desc' },
@@ -661,13 +664,13 @@ const getAllProperties = async (req, res) => {
                     ...SEASONAL_INCLUDE,
                 },
             }),
-            prisma.property.count({ where }),
+            prisma.property.count({ where:filter }),
         ]);
 
         res.json({
             success: true,
             ...formatPaginatedResponse(
-                formatPropertiesResponse(properties),
+                formatPropertiesResponse(!isAdmin&&req.user?.role!=='OWNER'?await entitlement.publicRows(properties):properties),
                 total,
                 pagination.page,
                 pagination.limit
@@ -707,6 +710,9 @@ const getPropertyById = async (req, res) => {
             });
         }
 
+        const privileged=req.user?.role==='ADMIN'||req.user?.id===property.ownerId;
+        const visible=privileged?property:(await entitlement.publicRows([property]))[0];
+        if(!visible||(!privileged&&property.status!=='Active'))return res.status(404).json({success:false,message:'Property not found.'});
         // Get booked dates for availability calendar
         const bookedDates = await prisma.booking.findMany({
             where: {
@@ -724,7 +730,7 @@ const getPropertyById = async (req, res) => {
             },
         });
 
-        const propertyData = formatPropertyResponse(property);
+        const propertyData = formatPropertyResponse(visible);
 
         res.json({
             success: true,
@@ -1219,14 +1225,14 @@ const getPropertiesByLocation = async (req, res) => {
         }
 
         const properties = await prisma.property.findMany({
-            where,
+            where:entitlement.publicWhere(where),
             include: {
                 owner: { select: { id: true, firstName: true, email: true } }
             },
             orderBy: { createdAt: 'desc' }
         });
 
-        res.json(formatPropertiesResponse(properties));
+        res.json(formatPropertiesResponse(await entitlement.publicRows(properties)));
     } catch (error) {
         console.error('Get properties by location error:', error);
         res.status(500).json({ success: false, message: 'Failed to search properties.' });
@@ -1240,14 +1246,7 @@ const getLocationSuggestions = async (req, res) => {
         if (!q) return res.json([]);
 
         const locations = await prisma.property.findMany({
-            where: {
-                status: 'Active',
-                OR: [
-                    { location: { contains: q } },
-                    { state: { contains: q } },
-                    { country: { contains: q } },
-                ]
-            },
+            where: entitlement.publicWhere({OR:[{location:{contains:q}},{state:{contains:q}},{country:{contains:q}}]}),
             select: {
                 location: true,
                 state: true,

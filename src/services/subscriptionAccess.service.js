@@ -3,10 +3,10 @@ const {activeWhere}=require('./billingPeriod.service');
 const { normalizeSocialMediaUrls } = require('../utils/listingLinks');
 
 /** Active paid subscription for listing properties. */
-async function getActiveSubscription(userId) {
+async function getActiveSubscription(userId,tx=prisma) {
     if (!userId) return null;
 
-    return prisma.userSubscription.findFirst({
+    return tx.userSubscription.findFirst({
         where: {
             userId,
             ...activeWhere(),
@@ -18,8 +18,8 @@ async function getActiveSubscription(userId) {
     });
 }
 
-async function countOwnerProperties(userId) {
-    return prisma.property.count({ where: { ownerId: userId } });
+async function countOwnerProperties(userId,tx=prisma) {
+    return tx.property.count({ where: { ownerId: userId,...(require('./propertyEntitlements.service').enabled()?{status:'Active',listingPausedByPlan:false}:{}) } });
 }
 
 function countIcalEntries(icalUrls) {
@@ -70,8 +70,8 @@ function planEntitlements(plan) {
 /**
  * Whether the user may create another listing under their plan.
  */
-async function assertCanCreateListing(userId) {
-    const subscription = await getActiveSubscription(userId);
+async function assertCanCreateListing(userId,tx=prisma) {
+    const subscription = await getActiveSubscription(userId,tx);
     if (!subscription) {
         return {
             allowed: false,
@@ -81,7 +81,7 @@ async function assertCanCreateListing(userId) {
         };
     }
 
-    const listingCount = await countOwnerProperties(userId);
+    const listingCount = await countOwnerProperties(userId,tx);
     const max = subscription.plan.maxProperties ?? 1;
 
     if (listingCount >= max) {
@@ -121,8 +121,8 @@ function isLegacyPlan(plan) {
 /**
  * Enforce plan entitlements on listing payload (photos, iCal, marketing links, featured).
  */
-async function assertListingPayload(userId, payload = {}) {
-    const subscription = await getActiveSubscription(userId);
+async function assertListingPayload(userId, payload = {},tx=prisma) {
+    const subscription = await getActiveSubscription(userId,tx);
     if (!subscription) {
         return {
             allowed: false,
@@ -132,7 +132,7 @@ async function assertListingPayload(userId, payload = {}) {
         };
     }
 
-    if (isLegacyPlan(subscription.plan)) {
+    if (!require('./propertyEntitlements.service').enabled() && isLegacyPlan(subscription.plan)) {
         const legacyEnt = planEntitlements(subscription.plan);
         if (
             (payload.isFeatured === true ||
