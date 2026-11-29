@@ -22,8 +22,7 @@ function linkId(resource,kind){
 async function reference(type,resource){
   if(recurring.isRecurringEvent(type)){
     const saleId=type.startsWith('PAYMENT.SALE.')?safeId(type==='PAYMENT.SALE.COMPLETED'?resource.id:resource.sale_id||resource.id):null;
-    const known=saleId?await prisma.recurringSale.findUnique({where:{id:saleId},include:{agreement:true}}):null;
-    return {orderId:safeId(type.startsWith('BILLING.SUBSCRIPTION.')?resource.id:resource.billing_agreement_id||known?.agreement.providerId)||('unresolved:'+ (saleId||safeId(resource.id)||'unknown')),recurringSaleId:saleId};
+    return {orderId:safeId(type.startsWith('BILLING.SUBSCRIPTION.')?resource.id:resource.billing_agreement_id)||('unresolved:'+ (saleId||safeId(resource.id)||'unknown')),recurringSaleId:saleId};
   }
   const related=resource.supplementary_data?.related_ids||{};
   const order=safeId(related.order_id)||linkId(resource,'order')||(type==='CHECKOUT.ORDER.APPROVED'?safeId(resource.id):null);
@@ -56,12 +55,20 @@ async function processEvent(event){
   const claimed=await prisma.payPalWebhookEvent.updateMany({where:{id:event.id,processedAt:null,nextAttemptAt:event.nextAttemptAt},data:{nextAttemptAt:next,attempts:{increment:1}}});
   if(!claimed.count)return false;
   try{
-    if(recurring.isRecurringEvent(event.eventType))await recurring.reconcileEvent(event.orderId,event.recurringSaleId,event.eventType);
+    if(recurring.isRecurringEvent(event.eventType)){
+      let agreementId=event.orderId;
+      if(agreementId.startsWith('unresolved:')&&event.recurringSaleId){
+        const sale=await prisma.recurringSale.findUnique({where:{id:event.recurringSaleId},include:{agreement:true}});
+        agreementId=sale?.agreement?.providerId;
+      }
+      if(!agreementId||agreementId.startsWith('unresolved:'))throw error(409,'Unresolved recurring agreement.');
+      await recurring.reconcileEvent(agreementId,event.recurringSaleId,event.eventType);
+    }
     else{
       const order=await resolveOrder(event.orderId);
       if(refundEvent(event.eventType))await engine.reconcileRefund(order,event.eventType);
       else{
-        try{await engine.finalize(order)}
+        try{await engine.finalize(order,undefined,undefined,{allowCapture:event.eventType==='CHECKOUT.ORDER.APPROVED'})}
         catch(e){
           const terminal=e.providerCode==='PAYMENT_ALREADY_SETTLED'||e.providerCode==='PAYMENT_REFUNDED'||(event.eventType==='CHECKOUT.ORDER.APPROVED'&&['CHECKOUT_CLOSED','PAYPAL_ORDER_VOIDED'].includes(e.providerCode));
           if(!terminal)throw e;
@@ -84,6 +91,13 @@ async function ingest(event){
   const record=await prisma.payPalWebhookEvent.upsert({where:{id:event.id},update:{},create:{id:event.id,mode:getPayPalMode(),eventType:type,...ref}});
   if(record.mode!==getPayPalMode()||record.eventType!==type||record.orderId!==ref.orderId||record.recurringSaleId!==ref.recurringSaleId)throw error(409,'Event identity conflict.');
   if(record.processedAt)return {duplicate:true};
+  // Keep the original synchronous recovery path available when the worker is disabled.
+  if(process.env.PAYMENT_RECOVERY_ENABLED!=='true'){
+    if(await processEvent(record))return {processed:true};
+    const fresh=await prisma.payPalWebhookEvent.findUnique({where:{id:record.id}});
+    if(fresh?.processedAt)return {processed:true};
+    throw error(503,'Event saved; reconciliation will be retried.');
+  }
   return {queued:true};
 }
 async function drain(){

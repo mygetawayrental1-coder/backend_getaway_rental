@@ -60,7 +60,10 @@ async function startCheckout(userId, { planId, couponId, couponCode, code, expec
     if (pending) {
       if (pending.checkoutReviewReason) throw error(409, REVIEW);
       if (pending.planId === planId && (replacing ? pending.billingReplacesId===sourceSubscriptionId : !pending.billingReplacesId) && (couponId ? pending.couponId === couponId : couponInput ?
-        pending.coupon?.code.toUpperCase() === couponInput.toUpperCase() : !pending.couponId)) return pending;
+        pending.coupon?.code.toUpperCase() === couponInput.toUpperCase() : !pending.couponId)) {
+        if(expectedAmountMinor!==undefined&&expectedAmountMinor!==pending.checkoutAmountMinor)throw Object.assign(error(409,'The saved checkout has a different confirmed price. Review the saved quote before continuing.'),{providerCode:'SAVED_QUOTE_CHANGED'});
+        return pending;
+      }
       throw error(409, 'Resume or safely cancel the existing checkout before changing plans.');
     }
     // All unresolved financial records were checked before pending checkout reuse.
@@ -321,7 +324,7 @@ async function activate(sub, payment, capture) {
   });
 }
 
-async function finalize(orderId, actorUserId, actorRole) {
+async function finalize(orderId, actorUserId, actorRole, {allowCapture=true}={}) {
   if (typeof orderId !== 'string' || !orderId) throw error(400, 'Payment reference required.');
   const payment = await prisma.payment.findUnique({ where: { paypalOrderId: orderId }, include: { subscription: { include } } });
   if (!payment?.subscription || payment.type !== 'subscription') throw error(404, 'Payment not found.');
@@ -339,7 +342,7 @@ async function finalize(orderId, actorUserId, actorRole) {
     await clearLookupReview(sub);
     sub.checkoutReviewReason = null;
   }
-  if (state.status === 'APPROVED' && !state.capture) {
+  if (state.status === 'APPROVED' && !state.capture && allowCapture) {
     if (sub.status !== 'PENDING' || sub.checkoutReviewReason) throw error(409, REVIEW);
     // Never retry an uncertain capture past PayPal's idempotency retention safety window.
     // A completed capture is still eligible for activation regardless of age.

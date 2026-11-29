@@ -706,4 +706,74 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
     });
   });
 
+  describe('Section 3 payment reliability',()=>{
+    const inbox=require('../../src/services/paymentEventInbox.service');
+    let eventIds=[],previousFlag;
+    beforeEach(()=>{eventIds=[];previousFlag=process.env.PAYMENT_RECOVERY_ENABLED;process.env.PAYMENT_RECOVERY_ENABLED='true'});
+    afterEach(async()=>{await prisma.payPalWebhookEvent.deleteMany({where:{id:{in:eventIds}}});if(previousFlag===undefined)delete process.env.PAYMENT_RECOVERY_ENABLED;else process.env.PAYMENT_RECOVERY_ENABLED=previousFlag});
+    async function event(type,resource){
+      const id='WH-'+randomUUID();eventIds.push(id);
+      await inbox.ingest({id,event_type:type,resource});
+      return prisma.payPalWebhookEvent.findUnique({where:{id}});
+    }
+    async function paid(){
+      const result=await checkout();
+      orders.get(result.order.orderId).status='APPROVED';
+      await engine.finalize(result.order.orderId,result.u.id,'END_USER');
+      return result;
+    }
+    test('same saved checkout cannot silently change the buyer-confirmed amount',async()=>{
+      const {u,p,sub}=await checkout();
+      await prisma.subscriptionPlan.update({where:{id:p.id},data:{price:120}});
+      await expect(engine.startCheckout(u.id,{planId:p.id,expectedAmountMinor:12000})).rejects.toMatchObject({providerCode:'SAVED_QUOTE_CHANGED'});
+      expect((await engine.startCheckout(u.id,{planId:p.id,expectedAmountMinor:10000})).id).toBe(sub.id);
+      expect(provider.create).toHaveBeenCalledTimes(1);
+    });
+    test('full external refund revokes only its own entitlement and is idempotent',async()=>{
+      const {u,sub,order}=await paid();
+      const capture=orders.get(order.orderId).purchase_units[0].payments.captures[0];
+      capture.status='REFUNDED';
+      const e=await event('PAYMENT.CAPTURE.REFUNDED',{supplementary_data:{related_ids:{order_id:order.orderId}}});
+      const results=await Promise.all([inbox.processEvent(e),inbox.processEvent(e)]);
+      expect(results.filter(Boolean)).toHaveLength(1);
+      expect((await prisma.payment.findUnique({where:{paypalOrderId:order.orderId}})).status).toBe('refunded');
+      expect((await prisma.userSubscription.findUnique({where:{id:sub.id}})).status).toBe('CANCELLED');
+      expect((await prisma.user.findUnique({where:{id:u.id}})).role).toBe('END_USER');
+      expect((await prisma.payPalWebhookEvent.findUnique({where:{id:e.id}})).attempts).toBe(1);
+      await expect(engine.finalize(order.orderId,u.id,'END_USER')).rejects.toMatchObject({providerCode:'PAYMENT_REFUNDED'});
+      expect(provider.capture).toHaveBeenCalledTimes(1);
+    });
+    test('partial refund preserves the paid record and creates a manual review',async()=>{
+      const {u,sub,order}=await paid();
+      orders.get(order.orderId).purchase_units[0].payments.captures[0].status='PARTIALLY_REFUNDED';
+      const e=await event('PAYMENT.CAPTURE.REFUNDED',{supplementary_data:{related_ids:{order_id:order.orderId}}});
+      expect(await inbox.processEvent(e)).toBe(true);
+      expect((await prisma.userSubscription.findUnique({where:{id:sub.id}})).checkoutReviewReason).toBe('PAYMENT_PARTIALLY_REFUNDED');
+      expect((await prisma.payment.findUnique({where:{paypalOrderId:order.orderId}})).status).toBe('paid');
+      expect((await engine.currentCheckout(u.id)).id).toBe(sub.id);
+    });
+    test('pending capture notification cannot initiate a charge',async()=>{
+      const {order}=await checkout();
+      orders.get(order.orderId).status='APPROVED';
+      const e=await event('PAYMENT.CAPTURE.PENDING',{supplementary_data:{related_ids:{order_id:order.orderId}}});
+      expect(await inbox.processEvent(e)).toBe(false);
+      expect(provider.capture).not.toHaveBeenCalled();
+      expect((await prisma.payPalWebhookEvent.findUnique({where:{id:e.id}})).lastErrorCode).toBe('PAYMENT_NOT_CONFIRMED');
+    });
+    test('historical settled notification is acknowledged without reactivating access',async()=>{
+      const {sub,order}=await paid();
+      await prisma.userSubscription.update({where:{id:sub.id},data:{status:'CANCELLED'}});
+      const e=await event('CHECKOUT.ORDER.APPROVED',{id:order.orderId});
+      expect(await inbox.processEvent(e)).toBe(true);
+      expect((await prisma.userSubscription.findUnique({where:{id:sub.id}})).status).toBe('CANCELLED');
+      expect(provider.capture).toHaveBeenCalledTimes(1);
+    });
+    test('event replay with changed identity is rejected and original row retained',async()=>{
+      const {order}=await checkout();
+      const e=await event('CHECKOUT.ORDER.APPROVED',{id:order.orderId});
+      await expect(inbox.ingest({id:e.id,event_type:'PAYMENT.CAPTURE.REFUNDED',resource:{supplementary_data:{related_ids:{order_id:order.orderId}}}})).rejects.toMatchObject({status:409});
+      expect((await prisma.payPalWebhookEvent.findUnique({where:{id:e.id}})).eventType).toBe('CHECKOUT.ORDER.APPROVED');
+    });
+  });
+
 });
