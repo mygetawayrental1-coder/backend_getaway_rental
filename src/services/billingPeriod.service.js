@@ -10,7 +10,7 @@ function interval(duration) {
   throw error(400,'This plan does not have a supported billing period.');
 }
 function asDate(value) {
-  const date = new Date(value);
+  const date = value instanceof Date || typeof value === 'string' || typeof value === 'number' ? new Date(value) : new Date(NaN);
   if (!Number.isFinite(date.getTime()) || value == null) throw error(400,'Invalid billing date.');
   return date;
 }

@@ -359,4 +359,26 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
     }
   });
 
+  test('billing preview cannot charge or modify historical purchased benefits', async()=>{
+    const u=await user(),p=await plan(100),target=await plan(200);
+    const current=await prisma.userSubscription.create({data:{userId:u.id,planId:p.id,status:'ACTIVE',endDate:new Date('9999-12-31T00:00:00Z')}});
+    await prisma.user.update({where:{id:u.id},data:{role:'OWNER'}});
+    const app=require('express')();app.use(require('express').json());app.use('/subscriptions',require('../../src/routes/subscription.routes'));
+    expect((await request(app).post('/subscriptions/change-preview').send({planId:target.id})).status).toBe(401);
+    const result=await request(app).post('/subscriptions/change-preview').set('Authorization','Bearer '+u.id).send({planId:target.id});
+    expect(result.status).toBe(200);
+    expect(result.body.data).toMatchObject({kind:'LEGACY_REVIEW',available:false});
+    expect(await prisma.userSubscription.findUnique({where:{id:current.id}})).toMatchObject({status:'ACTIVE',endDate:current.endDate,billingModel:null});
+    expect(await prisma.userSubscription.count({where:{userId:u.id}})).toBe(1);
+    expect(provider.create).not.toHaveBeenCalled();
+    expect(provider.capture).not.toHaveBeenCalled();
+  });
+  test('database rejects partial billing terms and automatic renewal without a valid model',async()=>{
+    const u=await user(),p=await plan();
+    const sub=await prisma.userSubscription.create({data:{userId:u.id,planId:p.id,status:'ACTIVE',endDate:new Date('9999-12-31T00:00:00Z')}});
+    await expect(prisma.userSubscription.update({where:{id:sub.id},data:{billingInterval:'MONTH'}})).rejects.toThrow();
+    await expect(prisma.userSubscription.update({where:{id:sub.id},data:{billingModel:'PREPAID',billingInterval:'MONTH',billingPaidMinor:100,autoRenew:true}})).rejects.toThrow();
+    expect((await prisma.userSubscription.findUnique({where:{id:sub.id}})).billingModel).toBeNull();
+  });
+
 });
