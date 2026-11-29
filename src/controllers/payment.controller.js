@@ -139,6 +139,16 @@ const getPaymentById = async (req, res) => {
   }
 };
 
+const adminPaymentEvents=async(req,res)=>{
+  try{
+    const pagination=getPagination(req.query.page,req.query.limit,{maxLimit:100});
+    const where={mode:getPayPalMode(),processedAt:null};
+    const [rows,total]=await Promise.all([prisma.payPalWebhookEvent.findMany({where,skip:pagination.skip,take:pagination.take,orderBy:[{attempts:'desc'},{createdAt:'asc'}]}),prisma.payPalWebhookEvent.count({where})]);
+    return res.json({success:true,...formatPaginatedResponse(rows,total,pagination.page,pagination.limit)});
+  }catch(e){return fail(res,e);}
+};
+const financialReviews=async(req,res)=>{try{res.json({success:true,data:await require('../services/financialReconciliation.service').list(req.user.id)});}catch(e){fail(res,e);}};
+const resolveFinancialReview=async(req,res)=>{try{res.json({success:true,data:await require('../services/financialReconciliation.service').resolve(req.user.id,req.params.kind,req.params.id,req.body)});}catch(e){fail(res,e);}};
 const getPayPalStatus = async (_req, res) => {
   res.json({
     success: true,
@@ -151,7 +161,7 @@ module.exports = {
   verifyPayment,
   getPaymentHistory,
   getPaymentById,
-  getPayPalStatus,
+  getPayPalStatus,adminPaymentEvents,financialReviews,resolveFinancialReview,
   finalizePayPalOrder,
   createPayPalOrderForSubscription,
   getCheckout,
