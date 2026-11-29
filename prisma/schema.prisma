@@ -520,6 +520,7 @@ model UserSubscription {
   billingCancelAt DateTime?
   billingNextPlanId String?
   billingEndedReason String?
+  billingQuote Json?
   @@index([billingModel, status, endDate])
   checkoutResolvedAt DateTime?
   checkoutResolution String?

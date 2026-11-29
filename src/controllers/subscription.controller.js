@@ -288,7 +288,9 @@ const previewPlanChange = async (req,res) => {
             const plan=await tx.subscriptionPlan.findUnique({where:{id:req.body.planId}});
             const billing=require('../services/billingPeriod.service');
             if(!billing.enabled())return previewChange(sub,plan);
-            return {...billing.executableQuote(sub,plan),sourceSubscriptionId:sub.id,available:true};
+            const q=billing.savedQuote(sub,plan);
+            await tx.userSubscription.update({where:{id:sub.id},data:{billingQuote:q}});
+            return {...q,available:true};
         });
         res.json({success:true,data:result});
     } catch(err) {res.status(err.status||500).json({success:false,message:err.status?err.message:'Billing preview unavailable.'});}
@@ -334,6 +336,7 @@ const cancelSubscription = async (req, res) => {
         await locked(req.user.id, async tx => {
             const sub = await tx.userSubscription.findFirst({ where: { userId: req.user.id, status: 'ACTIVE' } });
             if (!sub) throw Object.assign(new Error('No active plan.'), { status: 404 });
+            if(await tx.userSubscription.findFirst({where:{userId:req.user.id,OR:[{status:'PENDING'},{checkoutReviewReason:{not:null}}]}}))throw Object.assign(new Error('Resolve the pending checkout first.'),{status:409});
             await tx.userSubscription.update({ where: { id: sub.id }, data: { status: 'CANCELLED' } });
             await tx.user.updateMany({ where: { id: req.user.id, role: 'OWNER' }, data: { role: 'END_USER' } });
         });

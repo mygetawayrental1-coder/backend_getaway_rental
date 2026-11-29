@@ -37,7 +37,7 @@ async function locked(userId, fn) {
   }
 }
 
-async function startCheckout(userId, { planId, couponId, couponCode, code, expectedAmountMinor, billingAction, sourceSubscriptionId, acceptLegacyReplacement, expectedCreditMinor }) {
+async function startCheckout(userId, { planId, couponId, couponCode, code, expectedAmountMinor, billingAction, sourceSubscriptionId, acceptLegacyReplacement, expectedCreditMinor, quoteId }) {
   if (typeof planId !== 'string' || !planId) throw error(400, 'Select a plan.');
   const old = await currentCheckout(userId);
   if (old?.status === 'PENDING' && Date.now()-old.createdAt.getTime() >= CHECKOUT_TTL_MS) await expireCheckout(old.id, userId);
@@ -75,7 +75,7 @@ async function startCheckout(userId, { planId, couponId, couponCode, code, expec
     if(replacing){
       if(coupon)throw error(400,'Coupons cannot be combined with plan-change credits.');
       if(existing.billingCancelAt || existing.billingNextPlanId)throw error(409,'Clear the scheduled change before replacing this plan.');
-      change=billing.executableQuote(existing,plan,now());
+      change=billing.confirmQuote(existing,plan,quoteId,now());
       if(change.action!=='REPLACE')throw error(409,'Schedule this downgrade for the end of the paid period.');
       if(change.requiresLegacyConsent && acceptLegacyReplacement!==true)throw error(400,'Confirm replacement of your historical plan benefits.');
       if(!Number.isInteger(expectedCreditMinor)||expectedCreditMinor!==change.creditMinor)throw error(409,'Your plan-change credit changed. Refresh the quote.');
@@ -89,7 +89,7 @@ async function startCheckout(userId, { planId, couponId, couponCode, code, expec
     if (amount && !isPayPalConfigured()) throw error(503, 'Payment service temporarily unavailable.');
     // Reserve coupon capacity before accepting payment. Release only after safe cancellation.
     if (coupon) await tx.coupon.update({ where: { id: coupon.id }, data: { usedCount: { increment: 1 } } });
-    if(!amount && existing) await tx.userSubscription.update({where:{id:existing.id},data:{status:'CANCELLED',billingEndedReason:'REPLACED'}});
+    if(replacing) await tx.userSubscription.update({where:{id:existing.id},data:{billingQuote:require('@prisma/client').Prisma.DbNull,...(!amount?{status:'CANCELLED',billingEndedReason:'REPLACED'}:{})}});
     const sub = await tx.userSubscription.create({ data: {
       userId, planId, couponId: coupon?.id, status: amount ? 'PENDING' : 'ACTIVE',
       endDate: dated ? terms.endDate : new Date('9999-12-31T00:00:00.000Z'),

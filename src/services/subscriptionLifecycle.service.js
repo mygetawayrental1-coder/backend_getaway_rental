@@ -22,14 +22,15 @@ async function guard(tx,userId,sourceId){
   if(await tx.userSubscription.findFirst({where:{userId,OR:[{status:'PENDING'},{checkoutReviewReason:{not:null}}]}}))throw error(409,'Resolve your pending checkout before changing your subscription.');
   return current;
 }
-async function schedule(userId,{sourceSubscriptionId,planId}={}){
+async function schedule(userId,{sourceSubscriptionId,planId,quoteId}={}){
   billing.assertEnabled();
   return lock(userId,async tx=>{
     const current=await guard(tx,userId,sourceSubscriptionId);
     const plan=await tx.subscriptionPlan.findUnique({where:{id:typeof planId==='string'?planId:''}});
-    const q=billing.executableQuote(current,plan);
+    if(!plan||plan.status!=='Active')throw error(404,'Plan unavailable.');
+    const q=billing.confirmQuote(current,plan,quoteId);
     if(q.action!=='SCHEDULE')throw error(409,'This plan requires a payment review rather than a scheduled downgrade.');
-    return tx.userSubscription.update({where:{id:current.id},data:{billingNextPlanId:plan.id,billingCancelAt:null},include});
+    return tx.userSubscription.update({where:{id:current.id},data:{billingNextPlanId:plan.id,billingCancelAt:null,billingQuote:require('@prisma/client').Prisma.DbNull},include});
   });
 }
 async function cancel(userId,{sourceSubscriptionId,immediate=false,confirmImmediate=false}={}){
@@ -38,8 +39,8 @@ async function cancel(userId,{sourceSubscriptionId,immediate=false,confirmImmedi
     const current=await guard(tx,userId,sourceSubscriptionId);
     if(current.billingModel!=='PREPAID' && !immediate)throw error(400,'Historical plans have no paid period end. Confirm immediate cancellation explicitly.');
     if(immediate && confirmImmediate!==true)throw error(400,'Confirm immediate cancellation and loss of paid access.');
-    if(!immediate)return tx.userSubscription.update({where:{id:current.id},data:{billingCancelAt:current.endDate,billingNextPlanId:null},include});
-    const closed=await tx.userSubscription.update({where:{id:current.id},data:{status:'CANCELLED',billingEndedReason:'CUSTOMER_CANCELLED',billingCancelAt:null,billingNextPlanId:null},include});
+    if(!immediate)return tx.userSubscription.update({where:{id:current.id},data:{billingCancelAt:current.endDate,billingNextPlanId:null,billingQuote:require('@prisma/client').Prisma.DbNull},include});
+    const closed=await tx.userSubscription.update({where:{id:current.id},data:{status:'CANCELLED',billingEndedReason:'CUSTOMER_CANCELLED',billingCancelAt:null,billingNextPlanId:null,billingQuote:require('@prisma/client').Prisma.DbNull},include});
     await tx.user.updateMany({where:{id:userId,role:'OWNER'},data:{role:'END_USER'}});
     return closed;
   });
@@ -48,7 +49,7 @@ async function clearSchedule(userId,{sourceSubscriptionId}={}){
   billing.assertEnabled();
   return lock(userId,async tx=>{
     const current=await guard(tx,userId,sourceSubscriptionId);
-    return tx.userSubscription.update({where:{id:current.id},data:{billingCancelAt:null,billingNextPlanId:null},include});
+    return tx.userSubscription.update({where:{id:current.id},data:{billingCancelAt:null,billingNextPlanId:null,billingQuote:require('@prisma/client').Prisma.DbNull},include});
   });
 }
 async function overview(userId){

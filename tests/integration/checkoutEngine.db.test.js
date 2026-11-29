@@ -381,4 +381,98 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
     expect((await prisma.userSubscription.findUnique({where:{id:sub.id}})).billingModel).toBeNull();
   });
 
+  describe('enabled V2.1 prepaid lifecycle',()=>{
+    const lifecycle=require('../../src/services/subscriptionLifecycle.service');
+    const billing=require('../../src/services/billingPeriod.service');
+    let previous;
+    beforeEach(()=>{previous=process.env.V21_PREPAID_BILLING_ENABLED;process.env.V21_PREPAID_BILLING_ENABLED='true'});
+    afterEach(()=>{if(previous===undefined)delete process.env.V21_PREPAID_BILLING_ENABLED;else process.env.V21_PREPAID_BILLING_ENABLED=previous});
+    async function pay(u,p,options={}){
+      const sub=await engine.startCheckout(u.id,{planId:p.id,...options});
+      if(sub.status==='ACTIVE')return sub;
+      const order=await engine.createOrder(u.id,sub.id,{});
+      orders.get(order.orderId).status='APPROVED';
+      await engine.finalize(order.orderId,u.id,'END_USER');
+      return prisma.userSubscription.findUnique({where:{id:sub.id}});
+    }
+    async function quote(u,target){
+      const app=require('express')();app.use(require('express').json());app.use('/subscriptions',require('../../src/routes/subscription.routes'));
+      const q=await request(app).post('/subscriptions/change-preview').set('Authorization','Bearer '+u.id).send({planId:target.id});
+      expect(q.status).toBe(200);return q.body.data;
+    }
+    const changeArgs=q=>({billingAction:'REPLACE',sourceSubscriptionId:q.sourceSubscriptionId,quoteId:q.quoteId,expectedAmountMinor:q.amountMinor,expectedCreditMinor:q.creditMinor,acceptLegacyReplacement:true});
+    test('monthly and yearly periods begin at verified payment; replay never extends term',async()=>{
+      const u=await user(),p=await plan(100);
+      const sub=await engine.startCheckout(u.id,{planId:p.id});
+      expect(sub.billingModel).toBeNull();
+      const order=await engine.createOrder(u.id,sub.id,{});
+      orders.get(order.orderId).status='APPROVED';
+      await engine.finalize(order.orderId,u.id,'END_USER');
+      const first=await prisma.userSubscription.findUnique({where:{id:sub.id}});
+      expect(first).toMatchObject({billingModel:'PREPAID',billingInterval:'MONTH',billingPaidMinor:10000,autoRenew:false});
+      expect(first.endDate).toEqual(billing.periodEnd(first.startDate,'MONTH'));
+      await engine.finalize(order.orderId,u.id,'OWNER');
+      expect((await prisma.userSubscription.findUnique({where:{id:sub.id}})).endDate).toEqual(first.endDate);
+      const v=await user(),y=await plan(300);
+      const yearly=await prisma.subscriptionPlan.update({where:{id:y.id},data:{duration:'Yearly'}});
+      const year=await pay(v,yearly);
+      expect(year.endDate).toEqual(billing.periodEnd(year.startDate,'YEAR'));
+    });
+    test('upgrade uses saved credit and atomically replaces prior plan only after payment',async()=>{
+      const u=await user(),low=await plan(100),hi=await plan(200);
+      await prisma.subscriptionPlan.update({where:{id:hi.id},data:{maxProperties:2}});
+      const prior=await pay(u,low),q=await quote(u,hi);
+      expect(q.kind).toBe('UPGRADE');
+      const args=changeArgs(q);
+      const pending=await engine.startCheckout(u.id,{planId:hi.id,...args});
+      expect((await prisma.userSubscription.findUnique({where:{id:prior.id}})).status).toBe('ACTIVE');
+      expect((await engine.startCheckout(u.id,{planId:hi.id,...args})).id).toBe(pending.id);
+      await expect(lifecycle.cancel(u.id,{sourceSubscriptionId:prior.id,immediate:true,confirmImmediate:true})).rejects.toMatchObject({status:409});
+      const order=await engine.createOrder(u.id,pending.id,{});
+      orders.get(order.orderId).status='APPROVED';
+      await engine.finalize(order.orderId,u.id,'OWNER');
+      expect((await prisma.userSubscription.findUnique({where:{id:prior.id}})).status).toBe('CANCELLED');
+      expect((await prisma.userSubscription.findUnique({where:{id:pending.id}}))).toMatchObject({status:'ACTIVE',billingPaidMinor:20000,billingCreditMinor:q.creditMinor});
+      expect(await prisma.userSubscription.count({where:{userId:u.id,status:'ACTIVE'}})).toBe(1);
+    });
+    test('cancel abandoned upgrade preserves current plan and stale quotes cannot charge',async()=>{
+      const u=await user(),low=await plan(100),hi=await plan(200);
+      const prior=await pay(u,low),q=await quote(u,hi);
+      await prisma.subscriptionPlan.update({where:{id:hi.id},data:{price:201}});
+      await expect(engine.startCheckout(u.id,{planId:hi.id,...changeArgs(q)})).rejects.toMatchObject({status:409});
+      const q2=await quote(u,hi),pending=await engine.startCheckout(u.id,{planId:hi.id,...changeArgs(q2)});
+      await engine.cancelCheckout(u.id,pending.id);
+      expect((await prisma.userSubscription.findUnique({where:{id:prior.id}})).status).toBe('ACTIVE');
+    });
+    test('schedule downgrade, undo, cancel at period end, expiry and manual renewal',async()=>{
+      const u=await user(),low=await plan(100),high=await plan(200);
+      const p=await prisma.subscriptionPlan.update({where:{id:high.id},data:{maxProperties:3}});
+      const current=await pay(u,p),q=await quote(u,low);
+      expect(q.action).toBe('SCHEDULE');
+      expect((await lifecycle.schedule(u.id,{sourceSubscriptionId:current.id,planId:low.id,quoteId:q.quoteId})).billingNextPlanId).toBe(low.id);
+      await lifecycle.clearSchedule(u.id,{sourceSubscriptionId:current.id});
+      expect((await lifecycle.cancel(u.id,{sourceSubscriptionId:current.id})).billingCancelAt).toEqual(current.endDate);
+      expect((await prisma.userSubscription.findUnique({where:{id:current.id}})).status).toBe('ACTIVE');
+      await lifecycle.clearSchedule(u.id,{sourceSubscriptionId:current.id});
+      const start=new Date(Date.now()-35*86400000),end=new Date(Date.now()-86400000);
+      await prisma.userSubscription.update({where:{id:current.id},data:{startDate:start,endDate:end}});
+      expect(await require('../../src/services/subscriptionAccess.service').getActiveSubscription(u.id)).toBeNull();
+      await engine.locked(u.id,tx=>lifecycle.expireInTransaction(tx,u.id));
+      expect((await prisma.userSubscription.findUnique({where:{id:current.id}})).status).toBe('EXPIRED');
+      const renewed=await pay(u,low,{billingAction:'RENEW'});
+      expect(renewed.billingIntent).toBe('RENEW');
+      expect(renewed.status).toBe('ACTIVE');
+    });
+    test('historical purchased benefits stay active until explicit replacement or cancellation',async()=>{
+      const u=await user(),low=await plan(100),high=await plan(200);
+      const prior=await prisma.userSubscription.create({data:{userId:u.id,planId:low.id,status:'ACTIVE',endDate:new Date('9999-12-31T00:00:00Z')}});
+      await prisma.user.update({where:{id:u.id},data:{role:'OWNER'}});
+      const q=await quote(u,high);
+      expect(q).toMatchObject({requiresLegacyConsent:true,creditMinor:0,amountMinor:20000});
+      await expect(engine.startCheckout(u.id,{planId:high.id,...changeArgs(q),acceptLegacyReplacement:false})).rejects.toMatchObject({status:400});
+      await expect(lifecycle.cancel(u.id,{sourceSubscriptionId:prior.id})).rejects.toMatchObject({status:400});
+      expect((await prisma.userSubscription.findUnique({where:{id:prior.id}})).status).toBe('ACTIVE');
+    });
+  });
+
 });

@@ -82,4 +82,13 @@ function executableQuote(sub, plan, at=new Date()) {
   const creditMinor=legacy?0:Math.min(priceMinor,unusedCreditMinor(sub,at));
   return {kind,action:'REPLACE',targetPlanId:plan.id,interval:cadence,priceMinor,creditMinor,amountMinor:priceMinor-creditMinor,currency:'USD',requiresLegacyConsent:legacy};
 }
-module.exports={LEGACY,PREPAID,interval,periodEnd,isCurrent,unusedCreditMinor,previewChange,newTerms,enabled,activeWhere,assertEnabled,comparePlans,executableQuote};
+function savedQuote(sub,plan,at=new Date()) {
+  const q=executableQuote(sub,plan,at);
+  return {...q,quoteId:require('node:crypto').randomUUID(),sourceSubscriptionId:sub.id,sourceEnd:sub.endDate.toISOString(),sourcePlanVersion:sub.plan.updatedAt.toISOString(),targetPlanVersion:plan.updatedAt.toISOString(),expiresAt:new Date(Math.min(at.getTime()+15*60000,sub.billingModel===PREPAID?sub.endDate.getTime():Infinity)).toISOString(),...(q.effectiveAt?{effectiveAt:new Date(q.effectiveAt).toISOString()}:{})};
+}
+function confirmQuote(sub,plan,id,at=new Date()) {
+  const q=sub.billingQuote;
+  if(!q||typeof id!=='string'||q.quoteId!==id||q.sourceSubscriptionId!==sub.id||q.targetPlanId!==plan.id||q.sourceEnd!==sub.endDate.toISOString()||q.sourcePlanVersion!==sub.plan.updatedAt.toISOString()||q.targetPlanVersion!==plan.updatedAt.toISOString()||new Date(q.expiresAt)<=at||!isCurrent(sub,at))throw error(409,'Your quote expired or the plan changed. Review the latest price.');
+  return q;
+}
+module.exports={LEGACY,PREPAID,interval,periodEnd,isCurrent,unusedCreditMinor,previewChange,newTerms,enabled,activeWhere,assertEnabled,comparePlans,executableQuote,savedQuote,confirmQuote};
