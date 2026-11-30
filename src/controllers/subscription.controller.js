@@ -6,6 +6,7 @@ const { reconcileUserRole } = require('../services/subscriptionAccess.service');
 const { serializePlanForApi } = require('../utils/listingLinks');
 const { isPayPalConfigured } = require('../config/paypal');
 const {validatePlan}=require('../services/adminPlanValidation.service');
+const audit=require('../services/adminActionAudit.service');
 
 function parseOptionalIntOrNull(value) {
     if (value === undefined) return undefined;
@@ -107,7 +108,8 @@ const createPlan = async (req, res) => {
         const { name, price, specialPrice, duration, features, status, maxProperties } = req.body;
 
         validatePlan(req.body);
-        const plan = await prisma.subscriptionPlan.create({
+        const plan = await prisma.$transaction(async tx=>{
+        const created=await tx.subscriptionPlan.create({
             data: {
                 name,
                 price: parseFloat(price),
@@ -120,6 +122,7 @@ const createPlan = async (req, res) => {
             },
         });
 
+        await audit.record(tx,req.user,'PLAN_CREATED',created.id,{name:created.name,maxProperties:created.maxProperties,price:created.price});return created;});
         res.status(201).json({
             success: true,
             message: 'Plan created successfully.',
@@ -163,10 +166,14 @@ const updatePlan = async (req, res) => {
             updateData.maxProperties = Math.max(1, parseInt(maxProperties, 10) || 1);
         }
 
-        const plan = await prisma.subscriptionPlan.update({
-            where: { id },
-            data: updateData,
-        });
+        const plan = await prisma.$transaction(async tx=>{
+            const fresh=await tx.subscriptionPlan.findUnique({where:{id}});
+            if(!fresh||fresh.updatedAt.getTime()!==existing.updatedAt.getTime())throw Object.assign(Error('Plan changed. Refresh before saving.'),{status:409});
+            const material=Object.keys(updateData).filter(k=>!['name','features','status'].includes(k)&&updateData[k]!==fresh[k]);
+            if(material.length&&(await tx.userSubscription.count({where:{planId:id,status:{in:['ACTIVE','PENDING']}}})||await tx.recurringAgreement.count({where:{planId:id,providerTerminalAt:null}})))throw Object.assign(Error('This plan has existing subscription commitments. Create a replacement plan instead of changing its price or entitlements.'),{status:409});
+            const next=await tx.subscriptionPlan.update({where:{id},data:updateData});
+            await audit.record(tx,req.user,'PLAN_UPDATED',id,{fields:Object.keys(updateData),previousMaxProperties:fresh.maxProperties,maxProperties:next.maxProperties,previousStatus:fresh.status,status:next.status});return next;
+        },{isolationLevel:'Serializable'});
 
         res.json({
             success: true,
@@ -198,35 +205,12 @@ const deletePlan = async (req, res) => {
             });
         }
 
-        const [subCount, couponCount, recurringCount] = await Promise.all([
-            prisma.userSubscription.count({ where: { planId: id } }),
-            prisma.coupon.count({ where: { planId: id } }),
-            prisma.recurringAgreement.count({where:{planId:id}}),
-        ]);
-
-        if (subCount > 0 || couponCount > 0 || recurringCount > 0) {
-            const plan = await prisma.subscriptionPlan.update({
-                where: { id },
-                data: { status: 'Inactive' },
-            });
-            return res.json({
-                success: true,
-                softDeleted: true,
-                message:
-                    subCount > 0
-                        ? `This plan has ${subCount} subscription(s), so it was deactivated instead of deleted. Owners keep their history; it no longer appears on pricing.`
-                        : 'This plan is linked to coupons, so it was deactivated instead of deleted.',
-                data: plan,
-            });
-        }
-
-        await prisma.subscriptionPlan.delete({ where: { id } });
-
-        res.json({
-            success: true,
-            softDeleted: false,
-            message: 'Plan deleted successfully.',
+        const plan=await prisma.$transaction(async tx=>{
+            const next=await tx.subscriptionPlan.update({where:{id},data:{status:'Inactive'}});
+            await audit.record(tx,req.user,'PLAN_DEACTIVATED',id,{previousStatus:existing.status,status:'Inactive'});
+            return next;
         });
+        res.json({success:true,softDeleted:true,message:'Plan deactivated. Existing subscription and payment history is preserved.',data:plan});
     } catch (error) {
         console.error('Delete plan error:', error);
         res.status(500).json({
@@ -304,6 +288,8 @@ const adminAssignSubscription = async (req, res) => {
     try {
         const { userId } = req.params;
         const { planId, isCustom, customName, customMaxProperties } = req.body;
+        if(isCustom===true)validatePlan({name:customName||'Custom manual plan',price:0,duration:'Custom',maxProperties:customMaxProperties??1});
+        if(isCustom!==undefined&&typeof isCustom!=='boolean')return res.status(400).json({success:false,message:'Invalid custom plan selection.'});
         const { locked } = require('../services/checkoutEngine.service');
         const sub = await locked(userId, async tx => {
             await require('../services/recurringBilling.service').assertNoBlockingAgreement(tx,userId);
@@ -311,17 +297,20 @@ const adminAssignSubscription = async (req, res) => {
             if (!user || !user.isActive || user.role === 'ADMIN') throw Object.assign(new Error('Active customer required.'), { status: 400 });
             if (await tx.userSubscription.findFirst({ where: { userId, OR: [{ status: 'PENDING' }, { checkoutReviewReason: { not: null } }] } }))
                 throw Object.assign(new Error('Resolve the customer checkout before assigning a plan.'), { status: 409 });
+            const current=await tx.userSubscription.findFirst({where:{userId,...require('../services/billingPeriod.service').activeWhere()},include:{payment:true}});
+            if(current&&(current.billingModel||current.payment))throw Object.assign(Error('Resolve the existing paid subscription before assigning a manual plan.'),{status:409});
             const plan = isCustom ? await tx.subscriptionPlan.create({ data: {
                 name: customName || 'Custom manual plan', price: 0, duration: 'Custom',
                 maxProperties: Math.max(1, parseInt(customMaxProperties, 10) || 1),
                 features: JSON.stringify(['Custom manual limits']), status: 'Inactive'
             } }) : await tx.subscriptionPlan.findUnique({ where: { id: planId || '' } });
-            if (!plan) throw Object.assign(new Error('Plan not found.'), { status: 404 });
+            if (!plan||(!isCustom&&plan.status!=='Active')) throw Object.assign(new Error('Active plan not found.'), { status: 404 });
             await tx.userSubscription.updateMany({ where: { userId, status: 'ACTIVE' }, data: { status: 'CANCELLED' } });
             const result = await tx.userSubscription.create({ data: {
                 userId, planId: plan.id, status: 'ACTIVE', endDate: new Date('9999-12-31T00:00:00.000Z')
             }, include: { plan: true } });
             await tx.user.update({ where: { id: userId }, data: { role: 'OWNER' } });
+            await audit.record(tx,req.user,'MANUAL_SUBSCRIPTION_ASSIGNED',userId,{subscriptionId:result.id,planId:plan.id,previousSubscriptionId:current?.id??null});
             return result;
         });
         res.json({ success: true, message: 'Subscription assigned successfully.', data: sub });

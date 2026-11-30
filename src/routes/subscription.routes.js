@@ -20,6 +20,7 @@ router.get('/plans/:id', subscriptionController.getPlanById);
 router.post('/validate-coupon', couponLimiter, optionalAuth, couponController.validateCoupon);
 
 // Admin only - plan management
+router.get('/admin/audit',authenticate,isAdmin,async(req,res)=>{try{res.set('Cache-Control','private, no-store');res.json({success:true,data:await require('../services/adminActionAudit.service').list(require('../config/database'),req.query)});}catch(e){res.status(e.status||500).json({success:false,message:e.status?e.message:'Audit history unavailable.'});}});
 router.get('/admin/overview',authenticate,isAdmin,async(req,res)=>{try{res.set('Cache-Control','private, no-store');const userId=req.query.userId;if(userId!==undefined&&(typeof userId!=='string'||!userId.trim()))return res.status(400).json({success:false,message:'Invalid customer ID.'});res.json({success:true,data:await require('../services/adminSubscriptionOverview.service').overview(userId)});}catch(e){res.status(e.status||500).json({success:false,message:e.status?e.message:'Subscription overview unavailable.'});}});
 router.post('/plans', authenticate, isAdmin, subscriptionController.createPlan);
 router.put('/plans/:id', authenticate, isAdmin, subscriptionController.updatePlan);
