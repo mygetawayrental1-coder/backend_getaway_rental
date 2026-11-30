@@ -329,6 +329,8 @@ model Booking {
   propertyId String
   property   Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
 
+  guestRequestId String? @unique
+
   // Guest info (no auth required for booking)
   guestName    String
   guestEmail   String
@@ -1151,4 +1153,15 @@ model PaymentReconciliation {
   createdAt DateTime @default(now())
   @@index([target,createdAt])
   @@index([userId,createdAt])
+}
+
+model AdminActionAudit {
+  id String @id @default(cuid())
+  adminId String
+  action String
+  targetId String
+  details Json
+  createdAt DateTime @default(now())
+  @@index([targetId,createdAt])
+  @@index([createdAt])
 }

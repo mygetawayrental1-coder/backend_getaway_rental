@@ -692,6 +692,7 @@ const updateGuestRequestStatus = async (req, res) => {
                     const booking = await tx.booking.create({
                         data: {
                             propertyId: request.propertyId,
+                            guestRequestId: request.id,
                             guestName: request.fullName,
                             guestEmail: request.email,
                             guestPhone: request.phone,
@@ -710,6 +711,7 @@ const updateGuestRequestStatus = async (req, res) => {
                         },
                     });
 
+                    await require('../services/adminActionAudit.service').record(tx,req.user,'GUEST_REQUEST_ACCEPTED',request.id,{bookingId:booking.id});
                     return { reqRow, booking };
                 }, {
                     isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
