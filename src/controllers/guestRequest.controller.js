@@ -36,6 +36,7 @@ const TEMP_QUOTE_NOTE =
     'This is a temporary estimate and can change after discussions with the owner.';
 
 function formatUsd(amount) {
+    if(amount==null)return null;
     const n = Number(amount);
     if (!Number.isFinite(n)) return null;
     return `$${n.toFixed(2)}`;
@@ -297,25 +298,18 @@ const createGuestRequest = async (req, res) => {
                 seasons: property.seasonalPrices || [],
             });
             if (stayQuote.nights > 0) {
-                const charges = await prisma.bookingCharge.findMany({
-                    where: { isActive: true },
-                });
-                let feeTotal = 0;
-                for (const c of charges) {
-                    if (c.calcType === 'percent') {
-                        feeTotal += stayQuote.subtotal * (Number(c.value) || 0) / 100;
-                    } else {
-                        feeTotal += Number(c.value) || 0;
-                    }
-                }
-                feeTotal = Math.round(feeTotal * 100) / 100;
+                const [charges,definitions]=await Promise.all([
+                    prisma.bookingCharge.findMany({where:{isActive:true}}),
+                    prisma.dynamicField.findMany({where:{isActive:true,section:'pricing'}})
+                ]);
+                const fees=require('../services/guestQuote.service').estimateFees(stayQuote.subtotal,charges,property.customFields,definitions);
                 quote = {
                     nights: stayQuote.nights,
                     quotedNightlyRate: Math.round(stayQuote.subtotal / stayQuote.nights),
                     quotedSubtotal: stayQuote.subtotal,
-                    quotedServiceFee: feeTotal,
-                    quotedDynamicFees: 0,
-                    quotedTotal: Math.round((stayQuote.subtotal + feeTotal) * 100) / 100,
+                    quotedServiceFee: fees.serviceFee,
+                    quotedDynamicFees: fees.dynamicFees,
+                    quotedTotal: fees.total,
                 };
             }
         }
