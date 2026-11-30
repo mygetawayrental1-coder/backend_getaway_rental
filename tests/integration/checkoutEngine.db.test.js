@@ -982,4 +982,19 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
     expect(await prisma.adminActionAudit.findFirst({where:{targetId:row.id}})).toMatchObject({action:'BOOKING_CANCELLED',adminId:admin.id});
   });
 
+  test('manual grant revoke is scoped, confirmed and audited without affecting paid access',async()=>{
+    const admin=await user(),customer=await user(),p=await plan(0);
+    await prisma.user.update({where:{id:admin.id},data:{role:'ADMIN'}});
+    const app=require('express')();app.use(require('express').json());app.use('/subscriptions',require('../../src/routes/subscription.routes'));
+    const path='/subscriptions/admin/users/'+customer.id+'/subscriptions';
+    const auth=req=>req.set('Authorization','Bearer '+admin.id);
+    const assigned=await auth(request(app).post(path)).send({planId:p.id,expectedSubscriptionId:null,reason:'CI grant'});
+    expect(assigned.status).toBe(200);
+    const subscriptionId=assigned.body.data.id;
+    expect((await auth(request(app).post(path+'/revoke')).send({subscriptionId,confirm:false,reason:'CI revoke'})).status).toBe(400);
+    expect((await auth(request(app).post(path+'/revoke')).send({subscriptionId,confirm:true,reason:'CI revoke'})).status).toBe(200);
+    expect(await prisma.user.findUnique({where:{id:customer.id}})).toMatchObject({role:'END_USER'});
+    expect(await prisma.adminActionAudit.count({where:{targetId:customer.id,action:'MANUAL_SUBSCRIPTION_REVOKED'}})).toBe(1);
+  });
+
 });

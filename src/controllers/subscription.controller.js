@@ -287,7 +287,8 @@ const previewPlanChange = async (req,res) => {
 const adminAssignSubscription = async (req, res) => {
     try {
         const { userId } = req.params;
-        const { planId, isCustom, customName, customMaxProperties } = req.body;
+        const { planId, isCustom, customName, customMaxProperties, reason, expectedSubscriptionId } = req.body;
+        if(reason!==undefined&&(typeof reason!=='string'||!reason.trim()||reason.length>500))return res.status(400).json({success:false,message:'Enter a valid administrative reason.'});
         if(isCustom===true)validatePlan({name:customName||'Custom manual plan',price:0,duration:'Custom',maxProperties:customMaxProperties??1});
         if(isCustom!==undefined&&typeof isCustom!=='boolean')return res.status(400).json({success:false,message:'Invalid custom plan selection.'});
         const { locked } = require('../services/checkoutEngine.service');
@@ -298,6 +299,7 @@ const adminAssignSubscription = async (req, res) => {
             if (await tx.userSubscription.findFirst({ where: { userId, OR: [{ status: 'PENDING' }, { checkoutReviewReason: { not: null } }] } }))
                 throw Object.assign(new Error('Resolve the customer checkout before assigning a plan.'), { status: 409 });
             const current=await tx.userSubscription.findFirst({where:{userId,...require('../services/billingPeriod.service').activeWhere()},include:{payment:true}});
+            if(expectedSubscriptionId!==undefined&&(current?.id??null)!==expectedSubscriptionId)throw Object.assign(Error('Subscription changed. Refresh before assigning.'),{status:409});
             if(current&&(current.billingModel||current.payment))throw Object.assign(Error('Resolve the existing paid subscription before assigning a manual plan.'),{status:409});
             const plan = isCustom ? await tx.subscriptionPlan.create({ data: {
                 name: customName || 'Custom manual plan', price: 0, duration: 'Custom',
@@ -310,11 +312,33 @@ const adminAssignSubscription = async (req, res) => {
                 userId, planId: plan.id, status: 'ACTIVE', endDate: new Date('9999-12-31T00:00:00.000Z')
             }, include: { plan: true } });
             await tx.user.update({ where: { id: userId }, data: { role: 'OWNER' } });
-            await audit.record(tx,req.user,'MANUAL_SUBSCRIPTION_ASSIGNED',userId,{subscriptionId:result.id,planId:plan.id,previousSubscriptionId:current?.id??null});
+            await audit.record(tx,req.user,'MANUAL_SUBSCRIPTION_ASSIGNED',userId,{subscriptionId:result.id,planId:plan.id,previousSubscriptionId:current?.id??null,reason:reason?.trim()??'Legacy admin assignment'});
             return result;
         });
         res.json({ success: true, message: 'Subscription assigned successfully.', data: sub });
     } catch (err) { res.status(err.status || 500).json({ success: false, message: err.status ? err.message : 'Assignment failed.' }); }
+};
+
+const adminRevokeManual=async(req,res)=>{
+ try{
+  const {userId}=req.params,{subscriptionId,confirm,reason}=req.body||{};
+  if(typeof subscriptionId!=='string'||confirm!==true||typeof reason!=='string'||!reason.trim()||reason.length>500)return res.status(400).json({success:false,message:'Confirm the manual subscription and enter a reason.'});
+  const {locked}=require('../services/checkoutEngine.service');
+  const result=await locked(userId,async tx=>{
+   const user=await tx.user.findUnique({where:{id:userId}});
+   if(!user||user.role==='ADMIN')throw Object.assign(Error('Customer not found.'),{status:404});
+   await require('../services/recurringBilling.service').assertNoBlockingAgreement(tx,userId);
+   if(await tx.userSubscription.findFirst({where:{userId,OR:[{status:'PENDING'},{checkoutReviewReason:{not:null}}]}}))throw Object.assign(Error('Resolve the pending checkout first.'),{status:409});
+   const current=await tx.userSubscription.findFirst({where:{userId,...require('../services/billingPeriod.service').activeWhere()},include:{payment:true}});
+   if(!current||current.id!==subscriptionId)throw Object.assign(Error('Subscription changed. Refresh before revoking.'),{status:409});
+   if(current.billingModel||current.payment)throw Object.assign(Error('Paid access cannot be revoked through manual grant management.'),{status:409});
+   const row=await tx.userSubscription.update({where:{id:current.id},data:{status:'CANCELLED',billingEndedReason:'ADMIN_MANUAL_REVOKED'}});
+   await tx.user.updateMany({where:{id:userId,role:'OWNER'},data:{role:'END_USER'}});
+   await audit.record(tx,req.user,'MANUAL_SUBSCRIPTION_REVOKED',userId,{subscriptionId:row.id,reason:reason.trim()});
+   return {id:row.id,status:row.status};
+  });
+  res.json({success:true,data:result,message:'Manual subscription revoked.'});
+ }catch(err){res.status(err.status||500).json({success:false,message:err.status?err.message:'Revocation failed.'});}
 };
 
 // Cancel subscription (Owner or Admin)
@@ -359,5 +383,6 @@ module.exports = {
     getMySubscription,
     cancelSubscription,
     adminAssignSubscription,
+    adminRevokeManual,
     previewPlanChange,
 };

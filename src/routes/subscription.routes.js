@@ -26,6 +26,7 @@ router.post('/plans', authenticate, isAdmin, subscriptionController.createPlan);
 router.put('/plans/:id', authenticate, isAdmin, subscriptionController.updatePlan);
 router.delete('/plans/:id', authenticate, isAdmin, subscriptionController.deletePlan);
 router.post('/admin/users/:userId/subscriptions', authenticate, isAdmin, subscriptionController.adminAssignSubscription);
+router.post('/admin/users/:userId/subscriptions/revoke',authenticate,isAdmin,subscriptionController.adminRevokeManual);
 
 // Users without a plan can purchase; owners can renew.
 router.post('/', authenticate, requireRole(ROLES.END_USER, ROLES.OWNER, ROLES.ADMIN), subscriptionController.subscribe);
