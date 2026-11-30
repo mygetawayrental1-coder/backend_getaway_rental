@@ -206,7 +206,7 @@ class IcalService {
     /**
      * Internal: store overnight bounds as UTC midnights (same as import).
      */
-    async createEventForInternalBooking(inquiry) {
+    async createEventForInternalBooking(inquiry,db=prisma) {
         if (!inquiry.checkin || !inquiry.checkout || !inquiry.propertyId) {
             throw new Error('Booking must contain checkin, checkout, and propertyId.');
         }
@@ -219,7 +219,7 @@ class IcalService {
 
         const uid = inquiry.id + '-' + crypto.randomUUID().substring(0, 8);
 
-        await prisma.icalEvent.create({
+        await db.icalEvent.create({
             data: {
                 uid,
                 inquiryId: inquiry.id,

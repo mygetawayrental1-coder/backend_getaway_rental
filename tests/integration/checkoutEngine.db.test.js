@@ -57,6 +57,7 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
     });
   });
   afterEach(async () => {
+    await prisma.adminActionAudit.deleteMany({where:{adminId:{in:users}}});
     await prisma.paymentReconciliation.deleteMany({where:{userId:{in:users}}});
     await prisma.payment.deleteMany({ where:{ userId:{ in:users } } });
     await prisma.userSubscription.deleteMany({ where:{ userId:{ in:users } } });
@@ -948,6 +949,37 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
     expect((await read(u,'?kind=orders&limit=999')).status).toBe(400);
     expect((await read(u,'?kind=unknown')).status).toBe(400);
     expect((await read(u,'?kind=sales')).body.data.rows).toEqual([]);
+  });
+
+  test('admin plan changes are audited and cannot silently change committed entitlements',async()=>{
+    const customer=await user(),admin=await user(),p=await plan(0);
+    await prisma.user.update({where:{id:admin.id},data:{role:'ADMIN'}});
+    const app=require('express')();app.use(require('express').json());app.use('/subscriptions',require('../../src/routes/subscription.routes'));
+    const read=actor=>request(app).get('/subscriptions/admin/audit').set('Authorization','Bearer '+actor.id);
+    expect((await read(customer)).status).toBe(403);
+    const auth=req=>req.set('Authorization','Bearer '+admin.id);
+    await engine.startCheckout(customer.id,{planId:p.id,expectedAmountMinor:0});
+    expect((await auth(request(app).put('/subscriptions/plans/'+p.id)).send({maxProperties:5})).status).toBe(409);
+    expect((await auth(request(app).delete('/subscriptions/plans/'+p.id))).status).toBe(200);
+    expect(await prisma.subscriptionPlan.findUnique({where:{id:p.id}})).toMatchObject({status:'Inactive',maxProperties:1});
+    expect((await read(admin)).body.data.rows).toEqual(expect.arrayContaining([expect.objectContaining({action:'PLAN_DEACTIVATED',targetId:p.id,adminId:admin.id})]));
+  });
+
+  test('cancelling linked booking closes request and releases internal calendar block atomically',async()=>{
+    const owner=await user(),admin=await user();
+    await prisma.user.update({where:{id:admin.id},data:{role:'ADMIN'}});
+    const property=await prisma.property.create({data:{ownerId:owner.id,propertyName:'CI booking',location:'Test',guests:2,nightlyRate:100}});
+    const checkin=new Date('2090-02-01T00:00:00Z'),checkout=new Date('2090-02-02T00:00:00Z');
+    const reqRow=await prisma.guestRequest.create({data:{propertyId:property.id,fullName:'Guest',email:'guest@example.test',status:'ACCEPTED',checkin,checkout}});
+    const row=await prisma.booking.create({data:{propertyId:property.id,guestRequestId:reqRow.id,guestName:'Guest',guestEmail:'guest@example.test',status:'CONFIRMED',checkin,checkout,nights:1,nightlyRate:100,totalAmount:100}});
+    await require('../../src/services/ical.service').createEventForInternalBooking(row);
+    const app=require('express')();app.use(require('express').json());app.use('/bookings',require('../../src/routes/booking.routes'));
+    const response=await request(app).patch('/bookings/'+row.id+'/cancel').set('Authorization','Bearer '+admin.id).send({reason:'CI test'});
+    expect(response.status).toBe(200);
+    expect(await prisma.booking.findUnique({where:{id:row.id}})).toMatchObject({status:'CANCELLED'});
+    expect(await prisma.guestRequest.findUnique({where:{id:reqRow.id}})).toMatchObject({status:'CLOSED'});
+    expect(await prisma.icalEvent.count({where:{propertyId:property.id,inquiryId:row.id}})).toBe(0);
+    expect(await prisma.adminActionAudit.findFirst({where:{targetId:row.id}})).toMatchObject({action:'BOOKING_CANCELLED',adminId:admin.id});
   });
 
 });

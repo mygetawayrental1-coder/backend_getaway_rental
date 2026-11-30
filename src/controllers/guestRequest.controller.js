@@ -24,7 +24,7 @@ const {
 const icalService = require('../services/ical.service');
 const { getCheckoutConfig } = require('./checkoutField.controller');
 
-const {stayDates,party:validateParty,capacity,publicConflicts}=require('../services/guestBookingValidation.service');
+const {stayDates,party:validateParty,capacity,publicConflicts,stayLimits}=require('../services/guestBookingValidation.service');
 
 const PENDING_REQUEST_STATUSES = ['NEW', 'VIEWED', 'CONTACTED'];
 
@@ -270,6 +270,7 @@ const createGuestRequest = async (req, res) => {
         }
 
         capacity(party.guests,property.guests);
+        if(dates)stayLimits(dates.checkinDate,dates.checkoutDate,property);
         const maxGuests = Number(property.guests) || 0;
         if (maxGuests > 0 && party.guests > maxGuests) {
             return res.status(400).json({
@@ -360,9 +361,10 @@ const createGuestRequest = async (req, res) => {
 
         const createRequest=async tx=>{
             await entitlement.assertNewBooking(property.id,tx);
-            const current=await tx.property.findUnique({where:{id:property.id},select:{guests:true,status:true}});
+            const current=await tx.property.findUnique({where:{id:property.id},select:{guests:true,status:true,minNights:true,maxNights:true}});
             if(!current||current.status!=='Active')throw Object.assign(Error('Property is no longer available.'),{status:409});
             capacity(party.guests,current.guests);
+            if(dates)stayLimits(dates.checkinDate,dates.checkoutDate,current);
             if(dates){const conflicts=await findStayConflicts(property.id,dates.checkinDate,dates.checkoutDate,{tx});if(hasConflicts(conflicts))throw Object.assign(Error(conflictMessage(conflicts)),{status:409});}
             if(dates){const duplicate=await tx.guestRequest.findFirst({where:{propertyId:property.id,email:{equals:guestEmail,mode:'insensitive'},checkin:dates.checkinDate,checkout:dates.checkoutDate,status:{in:PENDING_REQUEST_STATUSES}},select:{id:true}});if(duplicate)throw Object.assign(Error('A request for these dates is already pending.'),{status:409});}
             return tx.guestRequest.create({
@@ -682,9 +684,10 @@ const updateGuestRequestStatus = async (req, res) => {
                         return { conflict: conflicts };
                     }
 
-                    const current=await tx.property.findUnique({where:{id:request.propertyId},select:{guests:true,status:true}});
+                    const current=await tx.property.findUnique({where:{id:request.propertyId},select:{guests:true,status:true,minNights:true,maxNights:true}});
                     if(!current||current.status!=='Active')throw Object.assign(Error('Property is no longer available.'),{status:409});
                     capacity(request.guests,current.guests);
+                    stayLimits(checkin,checkout,current);
                     const changed=await tx.guestRequest.updateMany({where:{id,status:previousStatus},data:{status}});
                     if(changed.count!==1)throw Object.assign(Error('Request status changed. Refresh and retry.'),{status:409});
                     const reqRow=await tx.guestRequest.findUnique({where:{id}});
@@ -711,6 +714,7 @@ const updateGuestRequestStatus = async (req, res) => {
                         },
                     });
 
+                    await icalService.createEventForInternalBooking(booking,tx);
                     await require('../services/adminActionAudit.service').record(tx,req.user,'GUEST_REQUEST_ACCEPTED',request.id,{bookingId:booking.id});
                     return { reqRow, booking };
                 }, {
@@ -728,17 +732,6 @@ const updateGuestRequestStatus = async (req, res) => {
                 }
 
                 updated = txResult.reqRow;
-
-                try {
-                    await icalService.createEventForInternalBooking({
-                        id: txResult.booking.id,
-                        propertyId: txResult.booking.propertyId,
-                        checkin: txResult.booking.checkin,
-                        checkout: txResult.booking.checkout,
-                    });
-                } catch (icalErr) {
-                    console.error('Failed to sync accepted request booking to iCal:', icalErr.message);
-                }
 
                 const overlappingPending = await prisma.guestRequest.findMany({
                     where: {

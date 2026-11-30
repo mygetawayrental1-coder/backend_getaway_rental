@@ -19,7 +19,7 @@ const {
 
 const BLOCKING_STATUSES = BLOCKING_BOOKING_STATUSES;
 const audit=require('../services/adminActionAudit.service');
-const {stayDates,party,capacity,publicConflicts}=require('../services/guestBookingValidation.service');
+const {stayDates,party,capacity,publicConflicts,stayLimits}=require('../services/guestBookingValidation.service');
 
 function parseDates(checkin, checkout) {
     return {
@@ -194,6 +194,7 @@ const checkAvailability = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Property not found.' });
         }
 
+        stayLimits(checkinDate,checkoutDate,property);
         if(req.body.guests!=null)capacity(party(req.body).guests,property.guests);
         const stay = await findStayConflicts(property.id, checkinDate, checkoutDate);
         const safe=publicConflicts(stay);
@@ -298,15 +299,17 @@ const createBooking = async (req, res) => {
 
         const guestParty=party({guests});
         capacity(guestParty.guests,property.guests);
+        stayLimits(checkinDate,checkoutDate,property);
         const guestClerkId = req.user?.id || null;
 
         let booking;
         try {
             booking = await prisma.$transaction(async (tx) => {
                 await entitlement.assertNewBooking(property.id,tx);
-                const current=await tx.property.findUnique({where:{id:property.id},select:{guests:true,status:true}});
+                const current=await tx.property.findUnique({where:{id:property.id},select:{guests:true,status:true,minNights:true,maxNights:true}});
                 if(!current||current.status!=='Active')throw Object.assign(Error('Property is no longer available.'),{status:409});
                 capacity(guestParty.guests,current.guests);
+                stayLimits(checkinDate,checkoutDate,current);
                 const stay = await findStayConflicts(
                     property.id,
                     checkinDate,
@@ -637,15 +640,17 @@ const confirmBooking = async (req, res) => {
                     return { conflict: stay };
                 }
 
-                const current=await tx.property.findUnique({where:{id:booking.propertyId},select:{guests:true,status:true}});
+                const current=await tx.property.findUnique({where:{id:booking.propertyId},select:{guests:true,status:true,minNights:true,maxNights:true}});
                 if(!current||current.status!=='Active')throw Object.assign(Error('Property is no longer available.'),{status:409});
                 capacity(booking.guests,current.guests);
+                stayLimits(booking.checkin,booking.checkout,current);
                 const invalid=validateDateRange(booking.checkin,booking.checkout);if(invalid)throw Object.assign(Error(invalid),{status:400});
                 const row = await tx.booking.update({
                     where: { id: booking.id,status:'PENDING' },
                     data: { status: 'CONFIRMED', confirmedAt: new Date() },
                     include: { property: true, payments: true },
                 });
+                await icalService.createEventForInternalBooking(row,tx);
                 await audit.record(tx,req.user,'BOOKING_CONFIRMED',row.id,{from:'PENDING',to:'CONFIRMED'});
                 return { row };
             }, {
@@ -681,17 +686,6 @@ const confirmBooking = async (req, res) => {
             }
         } catch (notifyErr) {
             console.error('Booking confirmed notification error:', notifyErr);
-        }
-
-        try {
-            await icalService.createEventForInternalBooking({
-                id: updated.id,
-                propertyId: updated.propertyId,
-                checkin: updated.checkin,
-                checkout: updated.checkout,
-            });
-        } catch (icalErr) {
-            console.error('Failed to sync confirmed booking to iCal:', icalErr.message);
         }
 
         res.json({

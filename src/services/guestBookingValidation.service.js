@@ -32,4 +32,10 @@ function party(body){
 }
 function capacity(guests,max){if(!Number.isInteger(max)||max<1||guests>max)throw error(400,'This property allows up to '+Math.max(0,max||0)+' guests.');}
 function publicConflicts(stay){return {ownerBlocked:!!stay.ownerBlocked,blockedDates:(stay.blockedDates||[]).map(x=>({date:x.date})),bookings:(stay.bookings||[]).map(x=>({checkin:x.checkin,checkout:x.checkout})),acceptedRequests:(stay.acceptedRequests||[]).map(x=>({checkin:x.checkin,checkout:x.checkout})),icalEvents:(stay.icalEvents||[]).map(x=>({dtStart:x.dtStart,dtEnd:x.dtEnd}))};}
-module.exports={stayDates,party,capacity,publicConflicts};
+function stayLimits(from,to,property){
+ const nights=(to-from)/86400000;
+ const min=property.minNights??1,max=property.maxNights;
+ if(nights<min)throw error(400,'This property requires at least '+min+' nights.');
+ if(max!=null&&max>0&&nights>max)throw error(400,'This property allows at most '+max+' nights.');
+}
+module.exports={stayDates,party,capacity,publicConflicts,stayLimits};
