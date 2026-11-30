@@ -1,4 +1,5 @@
 const prisma = require('../../config/database');
+const entitlement=require('../../services/propertyEntitlements.service');
 const { formatPropertiesResponse, getPagination, formatPaginatedResponse } = require('../../utils/helpers');
 
 /** GET /api/web/hosts/:userId — public host profile + active listings */
@@ -23,7 +24,7 @@ exports.getHostProfile = async (req, res) => {
         }
 
         const properties = await prisma.property.findMany({
-            where: { ownerId: userId, status: 'Active' },
+            where: entitlement.publicWhere({ownerId:userId}),
             orderBy: { createdAt: 'desc' },
             take: 24,
             include: {
@@ -47,7 +48,7 @@ exports.getHostProfile = async (req, res) => {
                 profilePic: user.profilePic,
                 about: user.about,
             },
-            properties: formatPropertiesResponse(properties),
+            properties: formatPropertiesResponse(await entitlement.publicRows(properties)),
         });
     } catch (error) {
         console.error('[web/hosts]', error);
@@ -73,7 +74,7 @@ exports.getHostReviews = async (req, res) => {
 
         const where = {
             isApproved: true,
-            property: { ownerId: userId },
+            property: entitlement.publicWhere({ownerId:userId}),
         };
 
         const [reviews, total] = await Promise.all([

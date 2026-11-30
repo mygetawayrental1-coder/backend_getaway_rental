@@ -56,6 +56,7 @@ model User {
   inquiries        Inquiry[]
   subscriptions    UserSubscription[]
   payments         Payment[]
+  recurringAgreements RecurringAgreement[]
   ownerRequests    OwnerRequest[]
   wishlists        Wishlist[]
   notifications    Notification[]
@@ -149,6 +150,9 @@ model Property {
   isFeatured Boolean @default(false)
   isNew      Boolean @default(true)
   sortOrder  Int     @default(0)
+  listingPriority Int @default(0)
+  listingPausedByPlan Boolean @default(false)
+  ownerPublicationPaused Boolean @default(false)
 
   // iCal calendar sync (Airbnb, VRBO, etc.)
   icalUrls String? // JSON: { airbnb: url, vrbo: url, ... }
@@ -184,6 +188,7 @@ model Property {
   seasonalPrices SeasonalPrice[]
 
   @@index([ownerId])
+  @@index([ownerId,status,listingPriority])
   @@index([status])
   @@index([rentalType])
   @@index([location])
@@ -245,6 +250,7 @@ model GuestRequest {
   propertyId String
   property   Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
 
+  guestClerkId String? // authenticated application user ID, never supplied by client
   fullName String
   email    String
   phone    String?
@@ -268,6 +274,7 @@ model GuestRequest {
   @@index([propertyId])
   @@index([status])
   @@index([email])
+  @@index([guestClerkId])
 }
 
 // Inquiry: owner-facing booking pipeline (used in admin portal & owner dashboard)
@@ -323,6 +330,8 @@ model Booking {
 
   propertyId String
   property   Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+
+  guestRequestId String? @unique
 
   // Guest info (no auth required for booking)
   guestName    String
@@ -474,6 +483,7 @@ model SubscriptionPlan {
   updatedAt DateTime @updatedAt
 
   subscriptions UserSubscription[]
+  recurringAgreements RecurringAgreement[]
   coupons       Coupon[]
 
   @@index([status])
@@ -496,6 +506,42 @@ model UserSubscription {
   couponId String?
   coupon   Coupon?          @relation(fields: [couponId], references: [id], onDelete: SetNull)
   payment  Payment?
+
+  // Durable checkout intent. Null for legacy or manually assigned subscriptions.
+  checkoutAmountMinor Int?
+  checkoutCurrency String?
+  checkoutMode String?
+  checkoutRequestId String? @unique
+  checkoutRequestBody Json?
+  checkoutStartedAt DateTime?
+  checkoutCaptureStartedAt DateTime?
+  checkoutPlanSnapshot Json?
+  checkoutCouponReserved Boolean @default(false)
+  checkoutReviewReason String?
+  checkoutNextCheckAt DateTime?
+  checkoutAttempts Int @default(0)
+  // Null means historical terms; do not infer paid periods retroactively.
+  billingModel String?
+  billingInterval String?
+  billingPaidMinor Int?
+  billingIntent String?
+  billingReplacesId String?
+  billingCreditMinor Int?
+  billingCreditLossMinor Int @default(0)
+  billingCancelAt DateTime?
+  billingNextPlanId String?
+  billingEndedReason String?
+  billingQuote Json?
+  billingReminderAt DateTime?
+  recurringAgreementId String?
+  recurringSaleId String? @unique
+  recurringAgreement RecurringAgreement? @relation(fields:[recurringAgreementId],references:[id],onDelete:Restrict)
+  @@index([billingModel, status, endDate])
+  checkoutResolvedAt DateTime?
+  checkoutResolution String?
+  checkoutResolvedBy String?
+  checkoutResolutionNote String?
+  @@index([status, checkoutNextCheckAt])
 
   @@index([userId])
   @@index([status])
@@ -541,7 +587,8 @@ model Payment {
   paypalPaymentId String?
   amount          Float
   currency        String  @default("USD")
-  status          String  @default("created") // created | paid | failed | refunded
+  status          String  @default("created") // created | paid | failed | refunded | reversed
+  retainedMinor Int? // Gross funds retained after confirmed financial adjustments; original amount remains immutable.
   type            String  // subscription | booking
 
   createdAt DateTime @default(now())
@@ -1028,4 +1075,95 @@ model SiteSettings {
   updatedAt DateTime @updatedAt
 
   @@index([key])
+}
+
+model PayPalWebhookEvent {
+  id String @id
+  mode String
+  orderId String
+  eventType String
+  recurringSaleId String?
+  processedAt DateTime?
+  nextAttemptAt DateTime @default(now())
+  attempts Int @default(0)
+  lastErrorCode String?
+  reviewTargets String[] @default([])
+  createdAt DateTime @default(now())
+  @@index([mode, processedAt, nextAttemptAt])
+  @@index([processedAt, createdAt])
+}
+
+model RecurringAgreement {
+  id String @id @default(cuid())
+  userId String
+  user User @relation(fields:[userId],references:[id],onDelete:Restrict)
+  planId String
+  plan SubscriptionPlan @relation(fields:[planId],references:[id],onDelete:Restrict)
+  providerPlanId String
+  providerId String? @unique
+  mode String
+  amountMinor Int
+  interval String
+  status String @default("CREATING")
+  requestId String @unique
+  requestBody Json
+  consentAt DateTime
+  cancelRequestedAt DateTime?
+  providerStatus String?
+  providerTerminalAt DateTime?
+  reviewReason String?
+  approvalUrl String?
+  scanFrom DateTime
+  nextCheckAt DateTime @default(now())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  periods UserSubscription[]
+  sales RecurringSale[]
+  @@index([userId,status])
+  @@index([mode,nextCheckAt])
+}
+model RecurringSale {
+  id String @id
+  agreementId String
+  agreement RecurringAgreement @relation(fields:[agreementId],references:[id],onDelete:Restrict)
+  amountMinor Int
+  retainedMinor Int?
+  reviewedStatus String?
+  status String
+  paidAt DateTime
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([agreementId,paidAt])
+}
+
+// Append-only merchant reconciliation evidence; IDs are retained even if accounts are later archived.
+model PaymentReconciliation {
+  id String @id @default(cuid())
+  target String
+  userId String
+  adminId String
+  mode String
+  providerReference String
+  providerStatus String
+  previousRetainedMinor Int
+  retainedMinor Int
+  creditLossMinor Int @default(0)
+  reason String
+  note String
+  eventIds String[] @default([])
+  creditAdjustments Json
+  createdAt DateTime @default(now())
+  @@index([target,createdAt])
+  @@index([userId,createdAt])
+}
+
+model AdminActionAudit {
+  id String @id @default(cuid())
+  adminId String
+  action String
+  targetId String
+  details Json
+  createdAt DateTime @default(now())
+  @@index([targetId,createdAt])
+  @@index([createdAt])
 }

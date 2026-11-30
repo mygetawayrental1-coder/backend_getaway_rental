@@ -57,11 +57,14 @@ class IcalService {
      * @returns {Promise<{ imported: number, updated: number, removed: number }>}
      */
     async importFromUrl(propertyId, source, url) {
+        const entitlement=require('./propertyEntitlements.service');
+        await entitlement.assertCalendar(propertyId,source,url);
         const stats = { imported: 0, updated: 0, removed: 0 };
         try {
             const { assertSafeHttpsUrl } = require('../utils/safeRemoteUrl');
         const safeUrl = await assertSafeHttpsUrl(url);
         const events = await ical.async.fromURL(safeUrl);
+            await entitlement.assertCalendar(propertyId,source,url);
             const seenUids = new Set();
             const sourceKey = String(source || 'external');
 
@@ -203,7 +206,7 @@ class IcalService {
     /**
      * Internal: store overnight bounds as UTC midnights (same as import).
      */
-    async createEventForInternalBooking(inquiry) {
+    async createEventForInternalBooking(inquiry,db=prisma) {
         if (!inquiry.checkin || !inquiry.checkout || !inquiry.propertyId) {
             throw new Error('Booking must contain checkin, checkout, and propertyId.');
         }
@@ -216,7 +219,7 @@ class IcalService {
 
         const uid = inquiry.id + '-' + crypto.randomUUID().substring(0, 8);
 
-        await prisma.icalEvent.create({
+        await db.icalEvent.create({
             data: {
                 uid,
                 inquiryId: inquiry.id,

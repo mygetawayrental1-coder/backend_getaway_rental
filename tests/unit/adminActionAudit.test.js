@@ -1,0 +1,2 @@
+const {record}=require('../../src/services/adminActionAudit.service');
+test('only administrators create audit entries',async()=>{const db={adminActionAudit:{create:jest.fn()}};await record(db,{id:'owner',role:'OWNER'},'PLAN_UPDATED','plan');expect(db.adminActionAudit.create).not.toHaveBeenCalled();await record(db,{id:'admin',role:'ADMIN'},'PLAN_UPDATED','plan',{maxProperties:2});expect(db.adminActionAudit.create).toHaveBeenCalledWith({data:{adminId:'admin',action:'PLAN_UPDATED',targetId:'plan',details:{maxProperties:2}}})});

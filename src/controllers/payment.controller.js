@@ -1,373 +1,44 @@
 const prisma = require('../config/database');
 const {
-  client: paypalClient,
   isPayPalConfigured,
   getPayPalMode,
-  getWebsiteBaseUrl,
 } = require('../config/paypal');
-const { OrdersController } = require('@paypal/paypal-server-sdk');
 const { getPagination, formatPaginatedResponse } = require('../utils/helpers');
-const { reconcileUserRole } = require('../services/subscriptionAccess.service');
-const { applyCoupon } = require('./coupon.controller');
 
-function allowedWebOrigin(origin) {
-  if (!origin || typeof origin !== 'string') return null;
-  let parsed;
-  try {
-    parsed = new URL(origin);
-  } catch {
-    return null;
-  }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
-  if (parsed.hostname.endsWith('.vercel.app') || parsed.hostname.endsWith('.up.railway.app')) return null;
-  if (parsed.hostname === 'mygetawayrental.com') return 'https://www.mygetawayrental.com';
-  const list = `${process.env.WEBSITE_URL || ''},${process.env.FRONTEND_URL || ''}`;
-  const ok = list.split(',').some((entry) => {
-    const raw = entry.trim();
-    if (!raw.startsWith('http')) return false;
-    try {
-      return new URL(raw).origin === parsed.origin;
-    } catch {
-      return false;
-    }
-  });
-  return ok ? parsed.origin : null;
+const engine = require('../services/checkoutEngine.service');
+const { quoteMinor } = require('../services/checkoutPolicy');
+const expectedSubscriptionAmount = sub => quoteMinor(sub.plan, sub.coupon?.isActive ? sub.coupon : null) / 100;
+const createPayPalOrderForSubscription = ({ userId, subscriptionId, ...options }) => engine.createOrder(userId, subscriptionId, options);
+const finalizePayPalOrder = (orderId, { actorUserId, actorRole } = {}) => engine.finalize(orderId, actorUserId, actorRole);
+function fail(res, err) {
+    const status = err.status || (['P2034','P2002'].includes(err.code) ? 409 : 503);
+    return res.status(status).json({ success: false, message: err.status ? err.message : 'Payment status temporarily unavailable. Do not pay again.', ...(err.providerCode ? { code: err.providerCode } : {}) });
 }
-
-function safeReturnPath(returnPath) {
-  const raw = String(returnPath || '/pricing?paypal=success');
-  if (!raw.startsWith('/') || raw.startsWith('//')) {
-    return '/pricing?paypal=success';
-  }
-  return raw;
-}
-
-// Allow deep-link URLs from the mobile app (e.g. mgwr://payment/success)
-function safeAppReturnUrl(url) {
-  if (!url || typeof url !== 'string') return null;
-  const trimmed = url.trim();
-  // Only allow custom scheme URLs — never arbitrary http(s) to prevent open-redirect
-  if (/^[a-z][a-z0-9+\-.]*:\/\//i.test(trimmed) && !trimmed.startsWith('http')) {
-    return trimmed;
-  }
-  return null;
-}
-
-function capturedAmount(captureData) {
-  const raw =
-    captureData?.purchaseUnits?.[0]?.payments?.captures?.[0]?.amount?.value ??
-    captureData?.purchaseUnits?.[0]?.amount?.value;
-  const n = parseFloat(raw);
-  return Number.isFinite(n) ? Math.round(n * 100) / 100 : null;
-}
-
-function expectedSubscriptionAmount(sub) {
-  let expected =
-    sub.plan.specialPrice != null && sub.plan.specialPrice > 0
-      ? sub.plan.specialPrice
-      : sub.plan.price;
-  if (sub.coupon && sub.coupon.isActive) {
-    if (sub.coupon.discountType === 'PERCENT') {
-      expected = expected * (1 - sub.coupon.discountValue / 100);
-    } else if (sub.coupon.discountType === 'FIXED') {
-      expected = Math.max(0, expected - sub.coupon.discountValue);
-    }
-  }
-  return Math.round(expected * 100) / 100;
-}
-
-async function createPayPalOrderForSubscription({ userId, subscriptionId, returnPath, returnOrigin, returnUrl: returnUrlOverride, cancelUrl: cancelUrlOverride }) {
-  if (!isPayPalConfigured()) {
-    const err = new Error('Payment service not configured.');
-    err.status = 503;
-    throw err;
-  }
-
-  const owned = await prisma.userSubscription.findFirst({
-    where: { id: subscriptionId, userId, status: 'PENDING' },
-    include: { plan: true, coupon: true },
-  });
-  if (!owned) {
-    const err = new Error('Invalid or expired checkout. Start subscribe again.');
-    err.status = 403;
-    throw err;
-  }
-
-  const chargeAmount = expectedSubscriptionAmount(owned);
-  if (chargeAmount <= 0) {
-    const err = new Error('No payment required for this subscription.');
-    err.status = 400;
-    throw err;
-  }
-
-  const website = allowedWebOrigin(returnOrigin) || getWebsiteBaseUrl();
-  // Mobile app passes deep-link returnUrl (e.g. mgwr://payment/success)
-  // Web passes returnPath which we append to the site the user was signed in on
-  const returnUrl =
-    safeAppReturnUrl(returnUrlOverride) ??
-    `${website}${safeReturnPath(returnPath)}`;
-  const cancelUrl =
-    safeAppReturnUrl(cancelUrlOverride) ??
-    `${website}/pricing?paypal=cancelled`;
-
-  const ordersController = new OrdersController(paypalClient);
-  const orderPayload = {
-    body: {
-      intent: 'CAPTURE',
-      purchaseUnits: [
-        {
-          amount: {
-            currencyCode: 'USD',
-            value: chargeAmount.toFixed(2),
-          },
-          description: `MyGetawayRental — ${owned.plan.name}`,
-          customId: subscriptionId,
-        },
-      ],
-      applicationContext: {
-        brandName: 'MyGetawayRental',
-        landingPage: 'NO_PREFERENCE',
-        userAction: 'PAY_NOW',
-        returnUrl,
-        cancelUrl,
-      },
-    },
-    prefer: 'return=representation',
-  };
-
-  const { result: order } = await ordersController.createOrder(orderPayload);
-
-  const payment = await prisma.payment.create({
-    data: {
-      paypalOrderId: order.id,
-      amount: chargeAmount,
-      currency: 'USD',
-      status: 'created',
-      type: 'subscription',
-      userId,
-      subscriptionId,
-    },
-  });
-
-  return {
-    orderId: order.id,
-    amount: chargeAmount,
-    currency: 'USD',
-    paymentId: payment.id,
-    approvalUrl: order.links?.find((link) => link.rel === 'approve')?.href,
-    mode: getPayPalMode(),
-  };
-}
-
 const createOrder = async (req, res) => {
-  try {
-    if (!isPayPalConfigured()) {
-      return res.status(503).json({
-        success: false,
-        message: 'Payment service not configured. Please contact administrator.',
-      });
-    }
-
-    const { subscriptionId, returnPath, returnOrigin, returnUrl, cancelUrl } = req.body;
-    const userId = req.user.id;
-
-    if (!subscriptionId) {
-      return res.status(400).json({
-        success: false,
-        message: 'A subscription is required to start checkout.',
-      });
-    }
-
-    const paypal = await createPayPalOrderForSubscription({
-      userId,
-      subscriptionId,
-      returnPath,
-      returnOrigin,
-      returnUrl,
-      cancelUrl,
-    });
-    return res.json({ success: true, data: paypal });
-  } catch (error) {
-    console.error('Create PayPal order error:', error?.result || error);
-    const details = Array.isArray(error?.result?.details) ? error.result.details : [];
-    const detailText = details.map((d) => d.description || d.issue).filter(Boolean).join(' ');
-    const status = error.statusCode || error.status || 500;
-    res.status(status >= 400 && status < 600 ? status : 500).json({
-      success: false,
-      message: detailText || error.message || 'Failed to create payment order.',
-    });
-  }
+    try { res.json({ success: true, data: await engine.createOrder(req.user.id, req.body.subscriptionId, req.body) }); }
+    catch (err) { fail(res, err); }
 };
-
-async function activateSubscriptionAfterPayment(subscriptionId, userId) {
-  const sub = await prisma.userSubscription.findUnique({
-    where: { id: subscriptionId },
-  });
-  if (!sub || sub.status !== 'PENDING') {
-    return false;
-  }
-
-  if (sub.couponId) {
-    try {
-      await applyCoupon(sub.couponId);
-    } catch (err) {
-      console.warn('[payments] coupon increment skipped:', err.message);
-    }
-  }
-
-  await prisma.userSubscription.update({
-    where: { id: subscriptionId },
-    data: { status: 'ACTIVE' },
-  });
-
-  const user = await prisma.user.findUnique({ where: { id: userId } });
-  if (user && user.role !== 'ADMIN' && user.role !== 'OWNER') {
-    await prisma.user.update({
-      where: { id: userId },
-      data: { role: 'OWNER' },
-    });
-  }
-  try {
-    await reconcileUserRole(userId);
-  } catch (_) {
-    /* optional */
-  }
-  return true;
-}
-
-async function finalizePayPalOrder(orderId, { actorUserId, actorRole } = {}) {
-  const pending = await prisma.payment.findUnique({
-    where: { paypalOrderId: orderId },
-    include: { subscription: true },
-  });
-  if (!pending) {
-    const err = new Error('Payment record not found for this order.');
-    err.status = 404;
-    throw err;
-  }
-  if (actorUserId && actorRole !== 'ADMIN' && pending.userId !== actorUserId) {
-    const err = new Error('Access denied.');
-    err.status = 403;
-    throw err;
-  }
-  if (pending.status === 'paid') {
-    return prisma.payment.findUnique({
-      where: { paypalOrderId: orderId },
-      include: {
-        subscription: { include: { plan: true } },
-        user: {
-          select: { id: true, email: true, firstName: true, lastName: true },
-        },
-      },
-    });
-  }
-
-  const ordersController = new OrdersController(paypalClient);
-  let captureData;
-  try {
-    const { result } = await ordersController.captureOrder({
-      id: orderId,
-      prefer: 'return=representation',
-    });
-    captureData = result;
-  } catch (captureErr) {
-    const already = String(captureErr.message || '').toLowerCase();
-    if (already.includes('already captured') || already.includes('order already')) {
-      const { result } = await ordersController.getOrder({ id: orderId });
-      captureData = result;
-    } else {
-      await prisma.payment.update({
-        where: { paypalOrderId: orderId },
-        data: { status: 'failed' },
-      });
-      throw captureErr;
-    }
-  }
-
-  if (captureData.status !== 'COMPLETED') {
-    await prisma.payment.update({
-      where: { paypalOrderId: orderId },
-      data: { status: 'failed' },
-    });
-    const err = new Error('Payment not completed.');
-    err.status = 400;
-    throw err;
-  }
-
-  const paid = capturedAmount(captureData);
-  const expected = Math.round(Number(pending.amount) * 100) / 100;
-  if (paid == null || Math.abs(paid - expected) > 0.05) {
-    await prisma.payment.update({
-      where: { paypalOrderId: orderId },
-      data: { status: 'failed' },
-    });
-    const err = new Error('Paid amount did not match the plan price.');
-    err.status = 400;
-    throw err;
-  }
-
-  const captureId =
-    captureData.purchaseUnits?.[0]?.payments?.captures?.[0]?.id;
-
-  const payment = await prisma.payment.update({
-    where: { paypalOrderId: orderId },
-    data: {
-      paypalPaymentId: captureId,
-      status: 'paid',
-    },
-    include: {
-      subscription: { include: { plan: true } },
-      user: {
-        select: { id: true, email: true, firstName: true, lastName: true },
-      },
-    },
-  });
-
-  if (payment.subscriptionId) {
-    await activateSubscriptionAfterPayment(
-      payment.subscriptionId,
-      pending.userId,
-    );
-  }
-  return payment;
-}
-
 const verifyPayment = async (req, res) => {
-  try {
-    if (!isPayPalConfigured()) {
-      return res.status(503).json({
-        success: false,
-        message: 'Payment service not configured.',
-      });
-    }
-
-    const { orderId } = req.body;
-    if (!orderId) {
-      return res.status(400).json({
-        success: false,
-        message: 'PayPal order ID is required.',
-      });
-    }
-
-    const payment = await finalizePayPalOrder(orderId, {
-      actorUserId: req.user.id,
-      actorRole: req.user.role,
-    });
-
-    res.json({
-      success: true,
-      message: 'Payment verified successfully.',
-      data: payment,
-    });
-  } catch (error) {
-    console.error('Verify PayPal payment error:', error);
-    const status = error.status || 500;
-    res.status(status).json({
-      success: false,
-      message: error.message || 'Payment verification failed.',
-      ...(process.env.NODE_ENV === 'development' && { error: error.message }),
-    });
-  }
+    try { res.json({ success: true, data: await engine.finalize(req.body.orderId, req.user.id, req.user.role) }); }
+    catch (err) { fail(res, err); }
+};
+const getCheckout = async (req, res) => {
+    try { const current = await engine.currentCheckout(req.user.id); if (current) await engine.expireCheckout(current.id,req.user.id); res.json({ success:true,data:engine.checkoutResponse(await engine.currentCheckout(req.user.id)) }); }
+    catch (err) { fail(res, err); }
+};
+const cancelCheckout = async (req, res) => {
+    try { res.json({ success: true, data: engine.checkoutResponse(await engine.cancelCheckout(req.user.id, req.params.id)) }); }
+    catch (err) { fail(res, err); }
+};
+const adminResolveCheckout = async (req,res) => {
+    try { res.json({success:true,data:engine.checkoutResponse(await engine.resolveLegacyCheckout(req.user.id,req.params.id,req.body))}); } catch(err){fail(res,err);}
+};
+const adminCheckouts = async (req, res) => {
+    try {
+        const rows = await prisma.userSubscription.findMany({ where: { OR: [{ status: 'PENDING' }, { checkoutReviewReason: { not: null } }] },
+            take: 100, orderBy: { updatedAt: 'desc' }, include: { plan: true, coupon: true, payment: true } });
+        res.json({ success: true, data: rows.map(s => ({ ...engine.checkoutResponse(s), userId: s.userId, reason: s.checkoutReviewReason, attempts: s.checkoutAttempts, nextCheckAt: s.checkoutNextCheckAt })) });
+    } catch (err) { fail(res, err); }
 };
 
 const getPaymentHistory = async (req, res) => {
@@ -468,6 +139,16 @@ const getPaymentById = async (req, res) => {
   }
 };
 
+const adminPaymentEvents=async(req,res)=>{
+  try{
+    const pagination=getPagination(req.query.page,req.query.limit,{maxLimit:100});
+    const where={mode:getPayPalMode(),processedAt:null};
+    const [rows,total]=await Promise.all([prisma.payPalWebhookEvent.findMany({where,skip:pagination.skip,take:pagination.take,orderBy:[{attempts:'desc'},{createdAt:'asc'}]}),prisma.payPalWebhookEvent.count({where})]);
+    return res.json({success:true,...formatPaginatedResponse(rows,total,pagination.page,pagination.limit)});
+  }catch(e){return fail(res,e);}
+};
+const financialReviews=async(req,res)=>{try{res.json({success:true,data:await require('../services/financialReconciliation.service').list(req.user.id)});}catch(e){fail(res,e);}};
+const resolveFinancialReview=async(req,res)=>{try{res.json({success:true,data:await require('../services/financialReconciliation.service').resolve(req.user.id,req.params.kind,req.params.id,req.body)});}catch(e){fail(res,e);}};
 const getPayPalStatus = async (_req, res) => {
   res.json({
     success: true,
@@ -480,8 +161,12 @@ module.exports = {
   verifyPayment,
   getPaymentHistory,
   getPaymentById,
-  getPayPalStatus,
+  getPayPalStatus,adminPaymentEvents,financialReviews,resolveFinancialReview,
   finalizePayPalOrder,
   createPayPalOrderForSubscription,
+  getCheckout,
+  cancelCheckout,
+  adminCheckouts,
+  adminResolveCheckout,
   expectedSubscriptionAmount,
 };

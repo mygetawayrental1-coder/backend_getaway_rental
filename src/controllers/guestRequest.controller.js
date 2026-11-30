@@ -2,6 +2,7 @@ const { Prisma } = require('@prisma/client');
 const prisma = require('../config/database');
 const { getPagination, formatPaginatedResponse } = require('../utils/helpers');
 const { verifyCaptcha } = require('./captcha.controller');
+const entitlement=require('../services/propertyEntitlements.service');
 const {
     sendGuestRequestNotification,
     sendGuestRequestConfirmationToGuest,
@@ -23,6 +24,8 @@ const {
 const icalService = require('../services/ical.service');
 const { getCheckoutConfig } = require('./checkoutField.controller');
 
+const {stayDates,party:validateParty,capacity,publicConflicts,stayLimits}=require('../services/guestBookingValidation.service');
+
 const PENDING_REQUEST_STATUSES = ['NEW', 'VIEWED', 'CONTACTED'];
 
 function startOfDay(value) {
@@ -33,6 +36,7 @@ const TEMP_QUOTE_NOTE =
     'This is a temporary estimate and can change after discussions with the owner.';
 
 function formatUsd(amount) {
+    if(amount==null)return null;
     const n = Number(amount);
     if (!Number.isFinite(n)) return null;
     return `$${n.toFixed(2)}`;
@@ -162,7 +166,8 @@ const createGuestRequest = async (req, res) => {
             captchaCode,
         } = req.body;
 
-        const party = normalizeGuestParty({ guests, adults, children, pets });
+        const party = validateParty({ guests, adults, children, pets });
+        const dates=stayDates(checkin,checkout,{optional:true});
 
         if (!(await verifyCaptcha(captchaId, captchaCode))) {
             return res.status(400).json({ success: false, message: 'Invalid or expired security code.' });
@@ -222,7 +227,7 @@ const createGuestRequest = async (req, res) => {
         }
 
         const property = await prisma.property.findFirst({
-            where: { OR: [{ id: propertyId }, { propertyId }] },
+            where: entitlement.publicWhere({OR:[{id:propertyId},{propertyId}]},'bookingManagement'),
             include: {
                 owner: {
                     select: {
@@ -260,11 +265,13 @@ const createGuestRequest = async (req, res) => {
                 return res.status(409).json({
                     success: false,
                     message: conflictMessage(conflicts),
-                    conflicts,
+                    conflicts:publicConflicts(conflicts),
                 });
             }
         }
 
+        capacity(party.guests,property.guests);
+        if(dates)stayLimits(dates.checkinDate,dates.checkoutDate,property);
         const maxGuests = Number(property.guests) || 0;
         if (maxGuests > 0 && party.guests > maxGuests) {
             return res.status(400).json({
@@ -291,25 +298,18 @@ const createGuestRequest = async (req, res) => {
                 seasons: property.seasonalPrices || [],
             });
             if (stayQuote.nights > 0) {
-                const charges = await prisma.bookingCharge.findMany({
-                    where: { isActive: true },
-                });
-                let feeTotal = 0;
-                for (const c of charges) {
-                    if (c.calcType === 'percent') {
-                        feeTotal += stayQuote.subtotal * (Number(c.value) || 0) / 100;
-                    } else {
-                        feeTotal += Number(c.value) || 0;
-                    }
-                }
-                feeTotal = Math.round(feeTotal * 100) / 100;
+                const [charges,definitions]=await Promise.all([
+                    prisma.bookingCharge.findMany({where:{isActive:true}}),
+                    prisma.dynamicField.findMany({where:{isActive:true,section:'pricing'}})
+                ]);
+                const fees=require('../services/guestQuote.service').estimateFees(stayQuote.subtotal,charges,property.customFields,definitions);
                 quote = {
                     nights: stayQuote.nights,
                     quotedNightlyRate: Math.round(stayQuote.subtotal / stayQuote.nights),
                     quotedSubtotal: stayQuote.subtotal,
-                    quotedServiceFee: feeTotal,
-                    quotedDynamicFees: 0,
-                    quotedTotal: Math.round((stayQuote.subtotal + feeTotal) * 100) / 100,
+                    quotedServiceFee: fees.serviceFee,
+                    quotedDynamicFees: fees.dynamicFees,
+                    quotedTotal: fees.total,
                 };
             }
         }
@@ -353,15 +353,24 @@ const createGuestRequest = async (req, res) => {
                       .trim()
                 : baseMessage || null;
 
-        const guestRequest = await prisma.guestRequest.create({
+        const createRequest=async tx=>{
+            await entitlement.assertNewBooking(property.id,tx);
+            const current=await tx.property.findUnique({where:{id:property.id},select:{guests:true,status:true,minNights:true,maxNights:true}});
+            if(!current||current.status!=='Active')throw Object.assign(Error('Property is no longer available.'),{status:409});
+            capacity(party.guests,current.guests);
+            if(dates)stayLimits(dates.checkinDate,dates.checkoutDate,current);
+            if(dates){const conflicts=await findStayConflicts(property.id,dates.checkinDate,dates.checkoutDate,{tx});if(hasConflicts(conflicts))throw Object.assign(Error(conflictMessage(conflicts)),{status:409});}
+            if(dates){const duplicate=await tx.guestRequest.findFirst({where:{propertyId:property.id,email:{equals:guestEmail,mode:'insensitive'},checkin:dates.checkinDate,checkout:dates.checkoutDate,status:{in:PENDING_REQUEST_STATUSES}},select:{id:true}});if(duplicate)throw Object.assign(Error('A request for these dates is already pending.'),{status:409});}
+            return tx.guestRequest.create({
             data: {
                 propertyId: property.id,
                 fullName: guestName,
+                guestClerkId: req.user?.id??null,
                 email: guestEmail,
                 phone,
                 message: messageWithQuote,
-                checkin: checkin ? new Date(checkin) : null,
-                checkout: checkout ? new Date(checkout) : null,
+                checkin: dates?.checkinDate??null,
+                checkout: dates?.checkoutDate??null,
                 guests: party.guests,
                 adults: party.adults,
                 children: party.children,
@@ -379,6 +388,8 @@ const createGuestRequest = async (req, res) => {
             },
         });
 
+        };
+        const guestRequest=await require('../services/checkoutEngine.service').locked(property.owner.id,createRequest);
         const mailData = emailPayload(guestRequest, property, quote, customFieldLabels);
 
         // Await both emails (in parallel) before responding — fire-and-forget after res.json()
@@ -435,6 +446,8 @@ const createGuestRequest = async (req, res) => {
             data: guestRequest,
         });
     } catch (error) {
+        if(error.status)return res.status(error.status).json({success:false,message:error.message});
+        if(error.code==='P2034')return res.status(409).json({success:false,message:'Availability changed. Please try again.'});
         console.error('Create guest request error:', error);
         res.status(500).json({
             success: false,
@@ -611,6 +624,8 @@ const updateGuestRequestStatus = async (req, res) => {
         }
 
         const previousStatus = request.status;
+        if(previousStatus==='ACCEPTED'&&status!=='ACCEPTED')return res.status(409).json({success:false,message:'Manage the confirmed reservation from Bookings instead.'});
+        if(status==='ACCEPTED'&&previousStatus==='ACCEPTED')return res.json({success:true,message:'Request already accepted.',data:request});
         let updated;
 
         const mailData = {
@@ -637,6 +652,8 @@ const updateGuestRequestStatus = async (req, res) => {
 
             const checkin = startOfDay(request.checkin);
             const checkout = startOfDay(request.checkout);
+            const invalid=require('../utils/stayAvailability').validateDateRange(checkin,checkout);
+            if(invalid)return res.status(400).json({success:false,message:invalid});
             const nightlyRate = request.property.nightlyRate || 0;
             const weekendRate = request.property.weekendRate || null;
             const quote = calculateStayQuote({
@@ -651,6 +668,7 @@ const updateGuestRequestStatus = async (req, res) => {
 
             try {
                 const txResult = await prisma.$transaction(async (tx) => {
+                    if(req.user.role!=='ADMIN')await entitlement.assertNewBooking(request.propertyId,tx);
                     const conflicts = await findStayConflicts(
                         request.propertyId,
                         checkin,
@@ -661,14 +679,19 @@ const updateGuestRequestStatus = async (req, res) => {
                         return { conflict: conflicts };
                     }
 
-                    const reqRow = await tx.guestRequest.update({
-                        where: { id },
-                        data: { status },
-                    });
+                    const current=await tx.property.findUnique({where:{id:request.propertyId},select:{guests:true,status:true,minNights:true,maxNights:true}});
+                    if(!current||current.status!=='Active')throw Object.assign(Error('Property is no longer available.'),{status:409});
+                    capacity(request.guests,current.guests);
+                    stayLimits(checkin,checkout,current);
+                    const changed=await tx.guestRequest.updateMany({where:{id,status:previousStatus},data:{status}});
+                    if(changed.count!==1)throw Object.assign(Error('Request status changed. Refresh and retry.'),{status:409});
+                    const reqRow=await tx.guestRequest.findUnique({where:{id}});
 
                     const booking = await tx.booking.create({
                         data: {
                             propertyId: request.propertyId,
+                            guestRequestId: request.id,
+                            guestClerkId: request.guestClerkId,
                             guestName: request.fullName,
                             guestEmail: request.email,
                             guestPhone: request.phone,
@@ -687,6 +710,8 @@ const updateGuestRequestStatus = async (req, res) => {
                         },
                     });
 
+                    await icalService.createEventForInternalBooking(booking,tx);
+                    await require('../services/adminActionAudit.service').record(tx,req.user,'GUEST_REQUEST_ACCEPTED',request.id,{bookingId:booking.id});
                     return { reqRow, booking };
                 }, {
                     isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
@@ -704,17 +729,6 @@ const updateGuestRequestStatus = async (req, res) => {
 
                 updated = txResult.reqRow;
 
-                try {
-                    await icalService.createEventForInternalBooking({
-                        id: txResult.booking.id,
-                        propertyId: txResult.booking.propertyId,
-                        checkin: txResult.booking.checkin,
-                        checkout: txResult.booking.checkout,
-                    });
-                } catch (icalErr) {
-                    console.error('Failed to sync accepted request booking to iCal:', icalErr.message);
-                }
-
                 const overlappingPending = await prisma.guestRequest.findMany({
                     where: {
                         propertyId: request.propertyId,
@@ -731,7 +745,7 @@ const updateGuestRequestStatus = async (req, res) => {
 
                 if (overlappingPending.length > 0) {
                     await prisma.guestRequest.updateMany({
-                        where: { id: { in: overlappingPending.map((r) => r.id) } },
+                        where: { id: { in: overlappingPending.map((r) => r.id) }, status: {in:PENDING_REQUEST_STATUSES} },
                         data: { status: 'REJECTED' },
                     });
 
@@ -766,6 +780,7 @@ const updateGuestRequestStatus = async (req, res) => {
                     console.error('Acceptance email failed:', emailError.message);
                 }
             } catch (bookingErr) {
+                if(bookingErr.status)return res.status(bookingErr.status).json({success:false,message:bookingErr.message});
                 if (bookingErr.code === 'P2034') {
                     return res.status(409).json({
                         success: false,
@@ -779,10 +794,9 @@ const updateGuestRequestStatus = async (req, res) => {
                 });
             }
         } else {
-            updated = await prisma.guestRequest.update({
-                where: { id },
-                data: { status },
-            });
+            const change=await prisma.guestRequest.updateMany({where:{id,status:previousStatus},data:{status}});
+            if(change.count!==1)return res.status(409).json({success:false,message:'Request status changed. Refresh and retry.'});
+            updated=await prisma.guestRequest.findUnique({where:{id}});
         }
 
         if (status === 'REJECTED' && previousStatus !== 'REJECTED') {
@@ -840,7 +854,9 @@ const deleteGuestRequest = async (req, res) => {
             });
         }
 
-        await prisma.guestRequest.delete({ where: { id } });
+        if(request.status==='ACCEPTED')return res.status(409).json({success:false,message:'Confirmed reservations must be managed from Bookings.'});
+        const deleted=await prisma.guestRequest.deleteMany({where:{id,status:request.status}});
+        if(deleted.count!==1)return res.status(409).json({success:false,message:'Request status changed. Refresh and retry.'});
 
         res.json({
             success: true,
@@ -855,7 +871,22 @@ const deleteGuestRequest = async (req, res) => {
     }
 };
 
+const getMyGuestRequests=async(req,res)=>{
+ try{
+  const {page,limit}=req.query;
+  const pagination=getPagination(page,limit);
+  const where={guestClerkId:req.user.id};
+  const [rows,total]=await prisma.$transaction([
+   prisma.guestRequest.findMany({where,skip:pagination.skip,take:pagination.take,orderBy:[{createdAt:'desc'},{id:'desc'}],select:{id:true,status:true,checkin:true,checkout:true,guests:true,createdAt:true,property:{select:{propertyName:true,location:true,slug:true}}}}),
+   prisma.guestRequest.count({where})
+  ]);
+  res.set('Cache-Control','private, no-store');
+  res.json({success:true,...formatPaginatedResponse(rows,total,pagination.page,pagination.limit)});
+ }catch(e){res.status(500).json({success:false,message:'Could not load your requests.'});}
+};
+
 module.exports = {
+    getMyGuestRequests,
     createGuestRequest,
     getOwnerGuestRequests,
     getGuestRequestById,

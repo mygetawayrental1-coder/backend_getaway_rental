@@ -1,14 +1,15 @@
 const prisma = require('../config/database');
+const {activeWhere}=require('./billingPeriod.service');
 const { normalizeSocialMediaUrls } = require('../utils/listingLinks');
 
 /** Active paid subscription for listing properties. */
-async function getActiveSubscription(userId) {
+async function getActiveSubscription(userId,tx=prisma) {
     if (!userId) return null;
 
-    return prisma.userSubscription.findFirst({
+    return tx.userSubscription.findFirst({
         where: {
             userId,
-            status: 'ACTIVE',
+            ...activeWhere(),
         },
         include: {
             plan: true,
@@ -17,8 +18,8 @@ async function getActiveSubscription(userId) {
     });
 }
 
-async function countOwnerProperties(userId) {
-    return prisma.property.count({ where: { ownerId: userId } });
+async function countOwnerProperties(userId,tx=prisma) {
+    return tx.property.count({ where: { ownerId: userId,...(require('./propertyEntitlements.service').enabled()?{status:'Active',listingPausedByPlan:false,ownerPublicationPaused:false}:{}) } });
 }
 
 function countIcalEntries(icalUrls) {
@@ -69,8 +70,8 @@ function planEntitlements(plan) {
 /**
  * Whether the user may create another listing under their plan.
  */
-async function assertCanCreateListing(userId) {
-    const subscription = await getActiveSubscription(userId);
+async function assertCanCreateListing(userId,tx=prisma) {
+    const subscription = await getActiveSubscription(userId,tx);
     if (!subscription) {
         return {
             allowed: false,
@@ -80,7 +81,7 @@ async function assertCanCreateListing(userId) {
         };
     }
 
-    const listingCount = await countOwnerProperties(userId);
+    const listingCount = await countOwnerProperties(userId,tx);
     const max = subscription.plan.maxProperties ?? 1;
 
     if (listingCount >= max) {
@@ -120,8 +121,8 @@ function isLegacyPlan(plan) {
 /**
  * Enforce plan entitlements on listing payload (photos, iCal, marketing links, featured).
  */
-async function assertListingPayload(userId, payload = {}) {
-    const subscription = await getActiveSubscription(userId);
+async function assertListingPayload(userId, payload = {},tx=prisma) {
+    const subscription = await getActiveSubscription(userId,tx);
     if (!subscription) {
         return {
             allowed: false,
@@ -131,7 +132,7 @@ async function assertListingPayload(userId, payload = {}) {
         };
     }
 
-    if (isLegacyPlan(subscription.plan)) {
+    if (!require('./propertyEntitlements.service').enabled() && isLegacyPlan(subscription.plan)) {
         const legacyEnt = planEntitlements(subscription.plan);
         if (
             (payload.isFeatured === true ||
@@ -246,14 +247,19 @@ async function getSubscriptionSummary(userId) {
     const listingCount = await countOwnerProperties(userId);
     const maxProperties = subscription?.plan?.maxProperties ?? 0;
     const entitlements = planEntitlements(subscription?.plan);
+    const entitlementMode=require('./propertyEntitlements.service').enabled();
+    const savedListingCount=entitlementMode?await prisma.property.count({where:{ownerId:userId}}):listingCount;
+    const hasBookingObligations=entitlementMode?!!(await prisma.booking.findFirst({where:{property:{ownerId:userId},status:{in:['CONFIRMED','ONGOING','COMPLETED','CANCELLED']}},select:{id:true}})):false;
 
     return {
+        entitlementMode,savedListingCount,hasBookingObligations,
         hasActiveSubscription: Boolean(subscription),
         subscription: subscription
             ? {
                   id: subscription.id,
                   status: subscription.status,
                   endDate: subscription.endDate,
+                  startDate:subscription.startDate,billingModel:subscription.billingModel,billingInterval:subscription.billingInterval,autoRenew:subscription.autoRenew,billingCancelAt:subscription.billingCancelAt,billingNextPlanId:subscription.billingNextPlanId,
                   planId: subscription.planId,
                   planName: subscription.plan.name,
                   maxProperties,
@@ -276,32 +282,17 @@ async function getSubscriptionSummary(userId) {
  */
 async function reconcileUserRole(userId) {
     if (!userId) return null;
-
-    const user = await prisma.user.findUnique({
-        where: { id: userId },
-        select: { id: true, role: true },
+    // Use the same lock as checkout activation and cancellation so a stale read
+    // cannot overwrite the role assigned by a just-completed payment.
+    const { locked } = require('./checkoutEngine.service');
+    return locked(userId, async tx => {
+        const user = await tx.user.findUnique({ where: { id: userId }, select: { id: true, role: true } });
+        if (!user || user.role === 'ADMIN') return user;
+        const subscription = await tx.userSubscription.findFirst({ where: { userId, ...activeWhere() }, select: { id: true } });
+        const desired = subscription ? 'OWNER' : 'END_USER';
+        if (user.role === desired) return user;
+        return tx.user.update({ where: { id: userId }, data: { role: desired }, select: { id: true, role: true } });
     });
-    if (!user || user.role === 'ADMIN') return user;
-
-    const subscription = await getActiveSubscription(userId);
-
-    if (subscription && user.role !== 'OWNER') {
-        return prisma.user.update({
-            where: { id: userId },
-            data: { role: 'OWNER' },
-            select: { id: true, role: true },
-        });
-    }
-
-    if (!subscription && user.role === 'OWNER') {
-        return prisma.user.update({
-            where: { id: userId },
-            data: { role: 'END_USER' },
-            select: { id: true, role: true },
-        });
-    }
-
-    return user;
 }
 
 /** Bulk sync roles for admin lists (no-plan → USER, active plan → OWNER). */
@@ -312,7 +303,7 @@ async function reconcileAllNonAdminRoles() {
             NOT: {
                 subscriptions: {
                     some: {
-                        status: 'ACTIVE',
+                        ...activeWhere(),
                     },
                 },
             },
@@ -325,7 +316,7 @@ async function reconcileAllNonAdminRoles() {
             role: 'END_USER',
             subscriptions: {
                 some: {
-                    status: 'ACTIVE',
+                    ...activeWhere(),
                 },
             },
         },

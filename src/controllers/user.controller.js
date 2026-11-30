@@ -218,14 +218,6 @@ const updateUser = async (req, res) => {
                     }
                 }
 
-                if (role === 'END_USER') {
-                    // Cancel plans so role reconcile does not immediately re-promote to OWNER.
-                    await prisma.userSubscription.updateMany({
-                        where: { userId: id, status: { in: ['ACTIVE', 'PENDING'] } },
-                        data: { status: 'CANCELLED' },
-                    });
-                }
-
                 updateData.role = role;
             }
         }
@@ -235,7 +227,15 @@ const updateUser = async (req, res) => {
             console.warn('updateUser ignored password field (Clerk auth).');
         }
 
-        const user = await prisma.user.update({
+        const { locked } = require('../services/checkoutEngine.service');
+        const user = await locked(id, async tx => {
+            if (updateData.role || updateData.isActive === false) {
+                if(updateData.role)await require('../services/recurringBilling.service').assertNoBlockingAgreement(tx,id);
+                const pending = await tx.userSubscription.findFirst({ where: { userId: id, OR: [{ status: 'PENDING' }, { checkoutReviewReason: { not: null } }] } });
+                if (pending && updateData.role) throw Object.assign(new Error('Resolve the pending checkout before changing roles.'), { status: 409 });
+                if (updateData.role === 'END_USER') await tx.userSubscription.updateMany({ where: { userId: id, status: 'ACTIVE' }, data: { status: 'CANCELLED' } });
+            }
+            return tx.user.update({
             where: { id },
             data: updateData,
             select: {
@@ -252,6 +252,7 @@ const updateUser = async (req, res) => {
                 paymentInstructions: true,
             },
         });
+        });
 
         res.json({
             success: true,
@@ -259,10 +260,10 @@ const updateUser = async (req, res) => {
             data: user,
         });
     } catch (error) {
-        console.error('Update user error:', error);
-        res.status(500).json({
+        console.error('Update user error:', error.code || error.status);
+        res.status(error.status || 500).json({
             success: false,
-            message: 'Failed to update profile.',
+            message: error.status ? error.message : 'Failed to update profile.',
         });
     }
 };
@@ -297,7 +298,13 @@ const deleteUser = async (req, res) => {
             }
         }
 
-        await prisma.user.delete({ where: { id } });
+        const { locked } = require('../services/checkoutEngine.service');
+        const deleted = await locked(id, async tx => {
+            if (await tx.payment.count({ where: { userId: id } }) || await tx.recurringAgreement.count({where:{userId:id}}) || await tx.userSubscription.count({ where: { userId: id, status: 'PENDING' } })) return false;
+            await tx.user.delete({ where: { id } });
+            return true;
+        });
+        if (!deleted) return res.status(409).json({ success: false, message: 'Account has payment records or pending checkout. Suspend instead of deleting.' });
 
         res.json({
             success: true,

@@ -1,5 +1,6 @@
 const { Prisma } = require('@prisma/client');
 const prisma = require('../config/database');
+const entitlement=require('../services/propertyEntitlements.service');
 const { getPagination, formatPaginatedResponse, parseJsonField } = require('../utils/helpers');
 const { verifyCaptcha } = require('./captcha.controller');
 const { createTypedNotification, NOTIFICATION_TYPES } = require('../services/notification.service');
@@ -17,6 +18,8 @@ const {
 } = require('../utils/stayAvailability');
 
 const BLOCKING_STATUSES = BLOCKING_BOOKING_STATUSES;
+const audit=require('../services/adminActionAudit.service');
+const {stayDates,party,capacity,publicConflicts,stayLimits}=require('../services/guestBookingValidation.service');
 
 function parseDates(checkin, checkout) {
     return {
@@ -36,7 +39,7 @@ function bookingOverlapFilter(propertyId, checkinDate, checkoutDate, statuses = 
 
 async function resolveProperty(propertyId) {
     return prisma.property.findFirst({
-        where: { OR: [{ id: propertyId }, { propertyId }] },
+        where: entitlement.publicWhere({OR:[{id:propertyId},{propertyId}]},'bookingManagement'),
         include: {
             owner: {
                 select: { id: true, email: true, firstName: true, lastName: true },
@@ -128,7 +131,7 @@ function isPropertyOwner(booking, user) {
 }
 
 function isBookingGuest(booking, user) {
-    if (booking.guestClerkId && booking.guestClerkId === user.id) return true;
+    if (booking.guestClerkId) return booking.guestClerkId === user.id;
     if (
         booking.guestEmail &&
         user.email &&
@@ -180,7 +183,7 @@ const checkAvailability = async (req, res) => {
             });
         }
 
-        const { checkinDate, checkoutDate } = parseDates(checkin, checkout);
+        const { checkinDate, checkoutDate } = stayDates(checkin, checkout);
         const dateError = validateDateRange(checkinDate, checkoutDate);
         if (dateError) {
             return res.status(400).json({ success: false, message: dateError });
@@ -191,7 +194,10 @@ const checkAvailability = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Property not found.' });
         }
 
+        stayLimits(checkinDate,checkoutDate,property);
+        if(req.body.guests!=null)capacity(party(req.body).guests,property.guests);
         const stay = await findStayConflicts(property.id, checkinDate, checkoutDate);
+        const safe=publicConflicts(stay);
         const available = !hasConflicts(stay);
         const nightlyRate = property.nightlyRate || property.minRate || 0;
         const weekendRate = property.weekendRate || null;
@@ -209,10 +215,10 @@ const checkAvailability = async (req, res) => {
             message: available
                 ? 'Property is available for booking.'
                 : conflictMessage(stay),
-            blockedDates: stay.blockedDates,
-            conflicts: stay.bookings,
-            icalConflicts: stay.icalEvents,
-            acceptedRequestConflicts: stay.acceptedRequests,
+            blockedDates: safe.blockedDates,
+            conflicts: safe.bookings,
+            icalConflicts: safe.icalEvents,
+            acceptedRequestConflicts: safe.acceptedRequests,
             data: {
                 propertyId: property.id,
                 propertyName: property.propertyName,
@@ -226,6 +232,7 @@ const checkAvailability = async (req, res) => {
             },
         });
     } catch (error) {
+        if(error.status)return res.status(error.status).json({success:false,message:error.message});
         console.error('Check availability error:', error);
         res.status(500).json({ success: false, message: 'Failed to check availability.' });
     }
@@ -260,7 +267,7 @@ const createBooking = async (req, res) => {
             });
         }
 
-        const { checkinDate, checkoutDate } = parseDates(checkin, checkout);
+        const { checkinDate, checkoutDate } = stayDates(checkin, checkout);
         const dateError = validateDateRange(checkinDate, checkoutDate);
         if (dateError) {
             return res.status(400).json({ success: false, message: dateError });
@@ -290,11 +297,19 @@ const createBooking = async (req, res) => {
         const nights = quote.nights;
         const totalAmount = quote.subtotal;
 
+        const guestParty=party({guests});
+        capacity(guestParty.guests,property.guests);
+        stayLimits(checkinDate,checkoutDate,property);
         const guestClerkId = req.user?.id || null;
 
         let booking;
         try {
             booking = await prisma.$transaction(async (tx) => {
+                await entitlement.assertNewBooking(property.id,tx);
+                const current=await tx.property.findUnique({where:{id:property.id},select:{guests:true,status:true,minNights:true,maxNights:true}});
+                if(!current||current.status!=='Active')throw Object.assign(Error('Property is no longer available.'),{status:409});
+                capacity(guestParty.guests,current.guests);
+                stayLimits(checkinDate,checkoutDate,current);
                 const stay = await findStayConflicts(
                     property.id,
                     checkinDate,
@@ -303,6 +318,8 @@ const createBooking = async (req, res) => {
                 );
                 if (hasConflicts(stay)) return { conflict: stay };
 
+                const duplicate=await tx.booking.findFirst({where:{propertyId:property.id,guestEmail:{equals:guestEmail,mode:'insensitive'},checkin:checkinDate,checkout:checkoutDate,status:'PENDING'},select:{id:true}});
+                if(duplicate)throw Object.assign(Error('A booking request for these dates is already pending.'),{status:409});
                 const created = await tx.booking.create({
                     data: {
                         propertyId: property.id,
@@ -312,7 +329,7 @@ const createBooking = async (req, res) => {
                         guestClerkId,
                         checkin: checkinDate,
                         checkout: checkoutDate,
-                        guests: parseInt(guests, 10) || 1,
+                        guests: guestParty.guests,
                         nights,
                         nightlyRate,
                         weekendRate,
@@ -351,7 +368,7 @@ const createBooking = async (req, res) => {
             return res.status(409).json({
                 success: false,
                 message: conflictMessage(booking.conflict),
-                conflicts: booking.conflict,
+                conflicts: publicConflicts(booking.conflict),
             });
         }
         booking = booking?.created;
@@ -379,6 +396,7 @@ const createBooking = async (req, res) => {
             data: formatBookingRow({ ...booking, payments: [] }),
         });
     } catch (error) {
+        if(error.status)return res.status(error.status).json({success:false,message:error.message});
         console.error('Create booking error:', error);
         res.status(500).json({ success: false, message: 'Failed to create booking.' });
     }
@@ -389,6 +407,7 @@ const createBooking = async (req, res) => {
  */
 const getOwnerBookings = async (req, res) => {
     try {
+        if(req.user.role==='END_USER'&&!entitlement.enabled())return res.status(403).json({success:false,message:'Owner access required.'});
         const { status, page, limit, sort } = req.query;
         const pagination = getPagination(page, limit);
 
@@ -396,6 +415,10 @@ const getOwnerBookings = async (req, res) => {
             property: { ownerId: req.user.id },
         };
         if (status) where.status = String(status).toUpperCase();
+        if(entitlement.enabled()&&req.user.role!=='ADMIN'){
+            const ent=await entitlement.getEntitlements(req.user.id);
+            if(!ent?.bookingManagement)where.AND=[{status:{in:['CONFIRMED','ONGOING','COMPLETED','CANCELLED']}}];
+        }
 
         const orderBy =
             sort === 'checkin_asc'
@@ -581,6 +604,7 @@ async function loadBookingForOwnerAction(id, user) {
     if (!booking) {
         return { error: { status: 404, message: 'Booking not found.' } };
     }
+    if(user.role==='END_USER'&&(!entitlement.enabled()||!['CONFIRMED','ONGOING','COMPLETED','CANCELLED'].includes(booking.status)))return {error:{status:403,message:'Only existing confirmed booking obligations are available.'}};
     if (user.role !== 'ADMIN' && !isPropertyOwner(booking, user)) {
         return { error: { status: 403, message: 'Only the property owner can perform this action.' } };
     }
@@ -605,6 +629,7 @@ const confirmBooking = async (req, res) => {
         let updated;
         try {
             updated = await prisma.$transaction(async (tx) => {
+                if(req.user.role!=='ADMIN')await entitlement.assertNewBooking(booking.propertyId,tx);
                 const stay = await findStayConflicts(
                     booking.propertyId,
                     booking.checkin,
@@ -615,11 +640,18 @@ const confirmBooking = async (req, res) => {
                     return { conflict: stay };
                 }
 
+                const current=await tx.property.findUnique({where:{id:booking.propertyId},select:{guests:true,status:true,minNights:true,maxNights:true}});
+                if(!current||current.status!=='Active')throw Object.assign(Error('Property is no longer available.'),{status:409});
+                capacity(booking.guests,current.guests);
+                stayLimits(booking.checkin,booking.checkout,current);
+                const invalid=validateDateRange(booking.checkin,booking.checkout);if(invalid)throw Object.assign(Error(invalid),{status:400});
                 const row = await tx.booking.update({
-                    where: { id: booking.id },
+                    where: { id: booking.id,status:'PENDING' },
                     data: { status: 'CONFIRMED', confirmedAt: new Date() },
                     include: { property: true, payments: true },
                 });
+                await icalService.createEventForInternalBooking(row,tx);
+                await audit.record(tx,req.user,'BOOKING_CONFIRMED',row.id,{from:'PENDING',to:'CONFIRMED'});
                 return { row };
             }, {
                 isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
@@ -656,23 +688,14 @@ const confirmBooking = async (req, res) => {
             console.error('Booking confirmed notification error:', notifyErr);
         }
 
-        try {
-            await icalService.createEventForInternalBooking({
-                id: updated.id,
-                propertyId: updated.propertyId,
-                checkin: updated.checkin,
-                checkout: updated.checkout,
-            });
-        } catch (icalErr) {
-            console.error('Failed to sync confirmed booking to iCal:', icalErr.message);
-        }
-
         res.json({
             success: true,
             message: 'Booking confirmed.',
             data: formatBookingRow(updated, { includeOwnerNotes: true }),
         });
     } catch (error) {
+        if(error.status)return res.status(error.status).json({success:false,message:error.message});
+        if(['P2025','P2034'].includes(error.code))return res.status(409).json({success:false,message:'Booking changed. Refresh and retry.'});
         console.error('Confirm booking error:', error);
         res.status(500).json({ success: false, message: 'Failed to confirm booking.' });
     }
@@ -693,11 +716,7 @@ const markOngoing = async (req, res) => {
             });
         }
 
-        const updated = await prisma.booking.update({
-            where: { id: booking.id },
-            data: { status: 'ONGOING', checkedInAt: new Date() },
-            include: { property: true, payments: true },
-        });
+        const updated=await prisma.$transaction(async tx=>{const row=await tx.booking.update({where:{id:booking.id,status:'CONFIRMED'},data:{status:'ONGOING',checkedInAt:new Date()},include:{property:true,payments:true}});await audit.record(tx,req.user,'BOOKING_CHECKED_IN',row.id,{from:'CONFIRMED',to:'ONGOING'});return row;});
 
         try {
             await notifyGuest(updated, updated.property, NOTIFICATION_TYPES.BOOKING_ONGOING);
@@ -711,6 +730,7 @@ const markOngoing = async (req, res) => {
             data: formatBookingRow(updated, { includeOwnerNotes: true }),
         });
     } catch (error) {
+        if(['P2025','P2034'].includes(error.code))return res.status(409).json({success:false,message:'Booking changed. Refresh and retry.'});
         console.error('Mark ongoing error:', error);
         res.status(500).json({ success: false, message: 'Failed to update booking.' });
     }
@@ -731,11 +751,7 @@ const completeBooking = async (req, res) => {
             });
         }
 
-        const updated = await prisma.booking.update({
-            where: { id: booking.id },
-            data: { status: 'COMPLETED', completedAt: new Date() },
-            include: { property: true, payments: true },
-        });
+        const updated=await prisma.$transaction(async tx=>{const row=await tx.booking.update({where:{id:booking.id,status:'ONGOING'},data:{status:'COMPLETED',completedAt:new Date()},include:{property:true,payments:true}});await audit.record(tx,req.user,'BOOKING_COMPLETED',row.id,{from:'ONGOING',to:'COMPLETED'});return row;});
 
         try {
             await notifyGuest(updated, updated.property, NOTIFICATION_TYPES.BOOKING_COMPLETED);
@@ -749,6 +765,7 @@ const completeBooking = async (req, res) => {
             data: formatBookingRow(updated, { includeOwnerNotes: true }),
         });
     } catch (error) {
+        if(['P2025','P2034'].includes(error.code))return res.status(409).json({success:false,message:'Booking changed. Refresh and retry.'});
         console.error('Complete booking error:', error);
         res.status(500).json({ success: false, message: 'Failed to complete booking.' });
     }
@@ -790,16 +807,14 @@ const cancelBooking = async (req, res) => {
         else if (isOwner && !isGuest) cancelledBy = 'owner';
         else if (isOwner && isGuest) cancelledBy = 'owner';
 
-        const updated = await prisma.booking.update({
-            where: { id: booking.id },
-            data: {
-                status: 'CANCELLED',
-                cancelledAt: new Date(),
-                cancelledBy,
-                cancelReason: reason || null,
-            },
-            include: { property: true, payments: true },
-        });
+        if(reason!=null&&(typeof reason!=='string'||reason.length>1000))return res.status(400).json({success:false,message:'Enter a valid cancellation reason.'});
+        const updated=await prisma.$transaction(async tx=>{
+            const row=await tx.booking.update({where:{id:booking.id,status:booking.status},data:{status:'CANCELLED',cancelledAt:new Date(),cancelledBy,cancelReason:reason||null},include:{property:true,payments:true}});
+            await tx.icalEvent.deleteMany({where:{propertyId:row.propertyId,inquiryId:row.id,source:'mygatewayrental'}});
+            if(row.guestRequestId)await tx.guestRequest.updateMany({where:{id:row.guestRequestId,status:'ACCEPTED'},data:{status:'CLOSED'}});
+            await audit.record(tx,req.user,'BOOKING_CANCELLED',row.id,{from:booking.status,to:'CANCELLED'});
+            return row;
+        },{isolationLevel:'Serializable'});
 
         try {
             if (cancelledBy === 'guest' || cancelledBy === 'admin') {
@@ -823,6 +838,7 @@ const cancelBooking = async (req, res) => {
             data: formatBookingRow(updated, { includeOwnerNotes: isOwner || isAdmin }),
         });
     } catch (error) {
+        if(['P2025','P2034'].includes(error.code))return res.status(409).json({success:false,message:'Booking changed. Refresh and retry.'});
         console.error('Cancel booking error:', error);
         res.status(500).json({ success: false, message: 'Failed to cancel booking.' });
     }

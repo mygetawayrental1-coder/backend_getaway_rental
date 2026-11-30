@@ -1,0 +1,41 @@
+name: Payment V2 backend validation
+on:
+  push:
+    branches: [feature/payment-reliability-v2, 'feature/v21-*']
+  pull_request:
+    branches: [main, feature/payment-reliability-v2, 'feature/v21-*']
+permissions:
+  contents: read
+jobs:
+  payment-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: checkout_test
+          POSTGRES_PASSWORD: checkout_test
+          POSTGRES_DB: checkout_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U checkout_test -d checkout_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgresql://checkout_test:checkout_test@127.0.0.1:5432/checkout_test
+      NODE_ENV: test
+      RUN_CHECKOUT_DB_TESTS: "1"
+      PAYMENT_RECOVERY_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - run: npx prisma validate
+      - run: npx prisma migrate deploy
+      - name: Report migration drift for review (read-only)
+        run: npx prisma migrate diff --from-url "$DATABASE_URL" --to-schema-datamodel prisma/schema.prisma --script
+      - run: find src -name '*.js' -print0 | xargs -0 -n1 node --check
+      - run: npm test

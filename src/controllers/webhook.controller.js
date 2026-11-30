@@ -43,22 +43,14 @@ async function handleClerk(req, res) {
 
 async function handlePayPal(req, res) {
     try {
-        const event = req.body || {};
-        const type = event.event_type || event.eventType;
-        const resource = event.resource || {};
-        const relatedOrder = resource.supplementary_data?.related_ids?.order_id;
-        const resolvedId =
-            relatedOrder ||
-            (type && String(type).includes('CHECKOUT.ORDER') ? resource.id : null);
-        if (!resolvedId) {
-            return res.json({ received: true, ignored: true });
-        }
-
-        const { finalizePayPalOrder } = require('./payment.controller');
-        await finalizePayPalOrder(resolvedId);
-        return res.json({ received: true });
+        const { verifyPayPalWebhook } = require('../services/paypalWebhook.service');
+        if (!(await verifyPayPalWebhook(req))) return res.status(401).json({ error: 'Invalid PayPal webhook signature' });
+        const result=await require('../services/paymentEventInbox.service').ingest(req.body||{});
+        // Acknowledge only after durable persistence. The recovery worker processes the event.
+        return res.json({received:true,...result});
     } catch (err) {
-        console.error('[webhook] PayPal handler error', err.message);
+        if(err.status===400||err.status===409)return res.status(err.status).json({error:err.message});
+        console.error('[webhook] PayPal handler error',err.code||err.name);
         return res.status(500).json({ error: 'PayPal webhook processing failed' });
     }
 }
