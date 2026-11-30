@@ -997,4 +997,20 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
     expect(await prisma.adminActionAudit.count({where:{targetId:customer.id,action:'MANUAL_SUBSCRIPTION_REVOKED'}})).toBe(1);
   });
 
+  test('guest request history is private, scoped to authenticated requester and contains no private notes',async()=>{
+    const guest=await user(),other=await user(),owner=await user();
+    const property=await prisma.property.create({data:{ownerId:owner.id,propertyName:'CI request history',location:'Test',guests:2}});
+    const row=await prisma.guestRequest.create({data:{propertyId:property.id,guestClerkId:guest.id,fullName:'Guest',email:guest.email,message:'private text'}});
+    const app=require('express')();app.use('/guest-requests',require('../../src/routes/guestRequest.routes'));
+    const get=actor=>request(app).get('/guest-requests/guest/my').set('Authorization','Bearer '+actor.id);
+    expect((await request(app).get('/guest-requests/guest/my')).status).toBe(401);
+    expect((await get(other)).body.data).toEqual([]);
+    const response=await get(guest);
+    expect(response.status).toBe(200);
+    expect(response.headers['cache-control']).toContain('no-store');
+    expect(response.body.data[0]).toMatchObject({id:row.id,status:'NEW'});
+    expect(response.body.data[0]).not.toHaveProperty('message');
+    expect(response.body.data[0]).not.toHaveProperty('email');
+  });
+
 });

@@ -371,6 +371,7 @@ const createGuestRequest = async (req, res) => {
             data: {
                 propertyId: property.id,
                 fullName: guestName,
+                guestClerkId: req.user?.id??null,
                 email: guestEmail,
                 phone,
                 message: messageWithQuote,
@@ -696,6 +697,7 @@ const updateGuestRequestStatus = async (req, res) => {
                         data: {
                             propertyId: request.propertyId,
                             guestRequestId: request.id,
+                            guestClerkId: request.guestClerkId,
                             guestName: request.fullName,
                             guestEmail: request.email,
                             guestPhone: request.phone,
@@ -875,7 +877,22 @@ const deleteGuestRequest = async (req, res) => {
     }
 };
 
+const getMyGuestRequests=async(req,res)=>{
+ try{
+  const {page,limit}=req.query;
+  const pagination=getPagination(page,limit);
+  const where={guestClerkId:req.user.id};
+  const [rows,total]=await prisma.$transaction([
+   prisma.guestRequest.findMany({where,skip:pagination.skip,take:pagination.take,orderBy:[{createdAt:'desc'},{id:'desc'}],select:{id:true,status:true,checkin:true,checkout:true,guests:true,createdAt:true,property:{select:{propertyName:true,location:true,slug:true}}}}),
+   prisma.guestRequest.count({where})
+  ]);
+  res.set('Cache-Control','private, no-store');
+  res.json({success:true,...formatPaginatedResponse(rows,total,pagination.page,pagination.limit)});
+ }catch(e){res.status(500).json({success:false,message:'Could not load your requests.'});}
+};
+
 module.exports = {
+    getMyGuestRequests,
     createGuestRequest,
     getOwnerGuestRequests,
     getGuestRequestById,

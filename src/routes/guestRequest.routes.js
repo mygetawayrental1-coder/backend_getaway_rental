@@ -1,11 +1,12 @@
 const express = require('express');
 const router = express.Router();
 const guestRequestController = require('../controllers/guestRequest.controller');
-const { authenticate } = require('../middleware/auth');
+const { authenticate, optionalAuth } = require('../middleware/auth');
 const { requireRole, ROLES } = require('../middleware/roles');
 
 // PUBLIC route - guests can submit requests without auth
-router.post('/', guestRequestController.createGuestRequest);
+router.post('/', optionalAuth, guestRequestController.createGuestRequest);
+router.get('/guest/my', authenticate, guestRequestController.getMyGuestRequests);
 
 // OWNER-only — guest booking requests for property hosts with a plan.
 router.get('/my', authenticate, requireRole(ROLES.OWNER), guestRequestController.getOwnerGuestRequests);

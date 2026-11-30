@@ -250,6 +250,7 @@ model GuestRequest {
   propertyId String
   property   Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
 
+  guestClerkId String? // authenticated application user ID, never supplied by client
   fullName String
   email    String
   phone    String?
@@ -273,6 +274,7 @@ model GuestRequest {
   @@index([propertyId])
   @@index([status])
   @@index([email])
+  @@index([guestClerkId])
 }
 
 // Inquiry: owner-facing booking pipeline (used in admin portal & owner dashboard)

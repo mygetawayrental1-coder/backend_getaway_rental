@@ -131,7 +131,7 @@ function isPropertyOwner(booking, user) {
 }
 
 function isBookingGuest(booking, user) {
-    if (booking.guestClerkId && booking.guestClerkId === user.id) return true;
+    if (booking.guestClerkId) return booking.guestClerkId === user.id;
     if (
         booking.guestEmail &&
         user.email &&
