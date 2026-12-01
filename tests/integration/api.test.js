@@ -232,3 +232,7 @@ test('public review and form request limit cannot be evaded with an arbitrary be
  const responses=[];for(let i=0;i<41;i++){responses.push(await request(app).post('/api/web/properties/nonexistent/reviews').set('Authorization','Bearer invalid-test-token').send({}));}
  expect(responses.at(-1).status).toBe(429);
 });
+
+test('invalid credential cannot silently downgrade a public mutation to anonymous',async()=>{
+ const res=await request(app).post('/bookings/create').set('Authorization','Bearer invalid-test-token').send({});expect(res.status).toBe(401);
+});

@@ -78,7 +78,7 @@ app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
 // Serve static files from uploads directory
 const uploadDir = process.env.UPLOAD_DIR || './uploads';
-app.use('/uploads', express.static(path.resolve(uploadDir),{dotfiles:'deny'}));
+app.use('/uploads', express.static(path.resolve(uploadDir),{dotfiles:'deny',index:false,redirect:false}));
 
 // Health check
 app.get('/', (req, res) => {
@@ -118,6 +118,8 @@ app.get('/', (req, res) => {
 // API Routes (mobile + admin)
 // Route-specific rate limiters are applied before each sensitive router.
 app.use('/auth', authLimiter, authRoutes);
+app.post('/properties/create-property',uploadLimiter);
+app.put('/properties/:id',uploadLimiter);
 app.use('/properties', propertyRoutes);
 app.post('/inquiries/create',publicFormLimiter);
 app.use('/inquiries', inquiryRoutes);

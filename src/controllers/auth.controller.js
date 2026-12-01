@@ -187,6 +187,7 @@ const editProfile = async (req, res) => {
             },
         });
 
+        req.propertyImagesCommitted=true;
         res.json({
             success: true,
             message: 'Profile updated successfully.',

@@ -96,17 +96,17 @@ async function getUserFromBearerToken(token) {
         if (user && user.role !== 'ADMIN') {
             try {
                 const reconciled = await reconcileUserRole(user.id);
-                if (reconciled?.role) {
-                    user = { ...user, role: reconciled.role };
-                }
+                if (!reconciled?.role) throw new Error('Role not available');
+                user = { ...user, role: reconciled.role };
             } catch (reconcileErr) {
-                console.warn('[auth] role reconcile failed:', reconcileErr.message);
+                console.warn('[auth] role reconcile failed:', reconcileErr.name);
+                throw Object.assign(new Error('Account access temporarily unavailable.'),{code:'AUTH_TEMPORARILY_UNAVAILABLE'});
             }
         }
 
         return user;
     } catch (error) {
-        if (error?.code === 'ACCOUNT_SUSPENDED') {
+        if (['ACCOUNT_SUSPENDED','AUTH_TEMPORARILY_UNAVAILABLE'].includes(error?.code)) {
             throw error;
         }
         console.error('[auth] Token verification failed:', error.message);
