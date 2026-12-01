@@ -760,7 +760,6 @@ const getPropertyById = async (req, res) => {
 /** Owner dashboard — only the signed-in user's properties. */
 const getMyProperties = async (req, res) => {
     try {
-        if(req.user.role==='END_USER'&&!entitlement.enabled())return res.status(403).json({success:false,message:'Owner access required.'});
         const { page, limit, status, search } = req.query;
         const pagination = getPagination(page, limit);
 
