@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const {requireExistingHost}=require('../services/ownerHistory.service');
 const inquiryController = require('../controllers/inquiry.controller');
 const { authenticate, optionalAuth } = require('../middleware/auth');
 const { requireRole, isAdmin, isAdminOrOwner, ROLES } = require('../middleware/roles');
@@ -11,9 +12,9 @@ router.post('/create', optionalAuth, inquiryController.createInquiry);
 // Guest booking requests are scoped to property owners only.
 
 // Owner routes
-router.get('/fetch-inquiry-emailId/:email', authenticate, requireRole(ROLES.OWNER, ROLES.ADMIN), inquiryController.getInquiriesByEmail);
-router.get('/:id', authenticate, isAdminOrOwner, inquiryController.getInquiryById);
+router.get('/fetch-inquiry-emailId/:email', authenticate, requireExistingHost({allowAdmin:true}), inquiryController.getInquiriesByEmail);
+router.get('/:id', authenticate, requireExistingHost({allowAdmin:true}), inquiryController.getInquiryById);
 router.patch('/:id/accept', authenticate, requireRole(ROLES.OWNER, ROLES.ADMIN), inquiryController.acceptInquiry);
-router.patch('/:id/reject', authenticate, requireRole(ROLES.OWNER, ROLES.ADMIN), inquiryController.rejectInquiry);
+router.patch('/:id/reject', authenticate, requireExistingHost({allowAdmin:true}), inquiryController.rejectInquiry);
 
 module.exports = router;

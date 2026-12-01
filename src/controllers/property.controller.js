@@ -67,6 +67,7 @@ async function assertPropertyOwner(req, res, property) {
         res.status(403).json({ success: false, message: 'Access denied.' });
         return false;
     }
+    if(property.status==='Deleted'){res.status(409).json({success:false,message:'Archived properties cannot be modified.'});return false;}
     return true;
 }
 
@@ -577,6 +578,7 @@ const createProperty = async (req, res) => {
         };
         const createdId=entitlement.enabled()?await require('../services/checkoutEngine.service').locked(ownerId,write):await prisma.$transaction(write,{maxWait:10000,timeout:30000});
 
+        req.propertyImagesCommitted=true;
         const property = await prisma.property.findUnique({
             where: { id: createdId },
             include: {
@@ -761,7 +763,6 @@ const getPropertyById = async (req, res) => {
 /** Owner dashboard — only the signed-in user's properties. */
 const getMyProperties = async (req, res) => {
     try {
-        if(req.user.role==='END_USER'&&!entitlement.enabled())return res.status(403).json({success:false,message:'Owner access required.'});
         const { page, limit, status, search } = req.query;
         const pagination = getPagination(page, limit);
 
@@ -1094,6 +1095,7 @@ const updateProperty = async (req, res) => {
                 }
         };
         await require('../services/checkoutEngine.service').locked(property.ownerId,write);
+        req.propertyImagesCommitted=true;
 
         const updated = await prisma.property.findUnique({
             where: { id: property.id },
