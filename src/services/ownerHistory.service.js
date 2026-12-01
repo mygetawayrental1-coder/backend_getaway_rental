@@ -1,7 +1,7 @@
 const prisma=require('../config/database');
 const {activeWhere}=require('./billingPeriod.service');
 // A cancelled checkout is not proof of a past hosting entitlement.
-const historicalWhere=userId=>({userId,status:{in:['ACTIVE','EXPIRED','CANCELLED']},OR:[{billingModel:{in:['PREPAID','RECURRING']}},{checkoutAmountMinor:0},{payment:{is:{status:{in:['paid','refunded','reversed']}}}}]});
+const historicalWhere=userId=>({userId,status:{in:['ACTIVE','EXPIRED','CANCELLED']},OR:[{billingModel:'RECURRING',recurringSaleId:{not:null}},{checkoutAmountMinor:0},{payment:{is:{status:{in:['paid','refunded','reversed']}}}}]});
 async function hasOwnerHistory(userId,db=prisma){
  if(!userId)return false;
  const [property,subscription,manual]=await Promise.all([

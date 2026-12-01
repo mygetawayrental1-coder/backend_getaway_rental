@@ -2,24 +2,25 @@ const express = require('express');
 const router = express.Router();
 const supportTicketController = require('../controllers/supportTicket.controller');
 const { authenticate } = require('../middleware/auth');
-const { requireRole, requireAdmin, ROLES } = require('../middleware/roles');
+const { requireAdmin } = require('../middleware/roles');
+const {requireExistingHost}=require('../services/ownerHistory.service');
 
-// Any authenticated user (guest support allowed)
+// Host support remains available after subscription expiry.
 router.post(
     '/tickets',
     authenticate,
-    requireRole(ROLES.OWNER, ROLES.END_USER),
+    requireExistingHost(),
     supportTicketController.createTicket,
 );
-router.get('/tickets', authenticate, supportTicketController.getMyTickets);
+router.get('/tickets', authenticate, requireExistingHost({allowAdmin:true}), supportTicketController.getMyTickets);
 router.get(
     '/admin/tickets',
     authenticate,
     requireAdmin,
     supportTicketController.getAllTickets,
 );
-router.get('/tickets/:id', authenticate, supportTicketController.getTicketById);
-router.post('/tickets/:id/reply', authenticate, supportTicketController.replyToTicket);
+router.get('/tickets/:id', authenticate, requireExistingHost({allowAdmin:true}), supportTicketController.getTicketById);
+router.post('/tickets/:id/reply', authenticate, requireExistingHost({allowAdmin:true}), supportTicketController.replyToTicket);
 router.patch(
     '/tickets/:id/status',
     authenticate,
