@@ -50,8 +50,10 @@ const getAllPlans = async (req, res) => {
     try {
         const { status } = req.query;
 
-        const where = {};
-        if (status) where.status = status;
+        const isAdmin = req.user?.role === 'ADMIN';
+        const where = isAdmin ? {} : { status: 'Active' };
+        if (isAdmin && status) where.status = status;
+        if (isAdmin) res.set('Cache-Control','private, no-store');
 
         const plans = await prisma.subscriptionPlan.findMany({
             where,
@@ -82,7 +84,7 @@ const getPlanById = async (req, res) => {
             where: { id },
         });
 
-        if (!plan) {
+        if (!plan || (req.user?.role !== 'ADMIN' && plan.status !== 'Active')) {
             return res.status(404).json({
                 success: false,
                 message: 'Plan not found.',

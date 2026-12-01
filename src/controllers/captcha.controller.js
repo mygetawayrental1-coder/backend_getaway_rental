@@ -1,4 +1,5 @@
 const { v4: uuidv4 } = require('uuid');
+const {randomInt}=require('node:crypto');
 const prisma = require('../config/database');
 
 // Helper to generate a simple SVG captcha
@@ -39,7 +40,7 @@ const createCaptcha = async (req, res) => {
         const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
         let code = '';
         for (let i = 0; i < 6; i++) {
-            code += chars[Math.floor(Math.random() * chars.length)];
+            code += chars[randomInt(chars.length)];
         }
         const id = uuidv4();
         const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
@@ -93,7 +94,8 @@ const verifyCaptcha = async (captchaId, answer, consume = true) => {
 
         const ok = stored.code.toLowerCase() === String(answer).trim().toLowerCase();
         if (ok && consume) {
-            await prisma.captchaChallenge.deleteMany({ where: { id: captchaId } });
+            const consumed=await prisma.captchaChallenge.deleteMany({ where: { id: captchaId, expiresAt:{gt:new Date()} } });
+            return consumed.count===1;
         }
         return ok;
     } catch (error) {

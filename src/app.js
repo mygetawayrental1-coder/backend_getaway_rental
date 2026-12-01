@@ -66,7 +66,7 @@ app.disable('x-powered-by');
 app.use((req,res,next)=>{res.set('X-Content-Type-Options','nosniff');if(req.headers.authorization)res.set('Cache-Control','private, no-store');next();});
 app.use(cors(corsPolicy()));
 
-// Global rate limiter — 2000 requests / IP / 15 min (public GETs skipped)
+// General and higher-volume public-read budgets are mutually exclusive.
 app.use(globalLimiter);
 app.use(publicReadLimiter);
 
@@ -119,7 +119,8 @@ app.get('/', (req, res) => {
 // Route-specific rate limiters are applied before each sensitive router.
 app.use('/auth', authLimiter, authRoutes);
 app.use('/properties', propertyRoutes);
-app.use('/inquiries', publicFormLimiter,inquiryRoutes);
+app.post('/inquiries/create',publicFormLimiter);
+app.use('/inquiries', inquiryRoutes);
 app.use('/users', userRoutes);
 app.use('/user', userRoutes); // Alias for mobile app compatibility
 app.use('/owners', ownerRoutes);
@@ -132,23 +133,27 @@ app.use('/guest-requests', guestRequestLimiter, guestRequestRoutes);
 app.use('/bookings', bookingLimiter, bookingRoutes);
 app.use('/notifications', notificationRoutes);
 app.use('/payouts', payoutRoutes);
-app.use('/messages',publicFormLimiter,messageRoutes);
+app.post('/messages/conversations',publicFormLimiter);
+app.use('/messages', messageRoutes);
 app.use('/support', supportRoutes);
 app.use('/coupons', couponRoutes);
 app.use('/reviews', reviewRoutes);
-app.use('/owner-requests',publicFormLimiter,ownerRequestRoutes);
+app.post('/owner-requests/custom-pricing/guest',publicFormLimiter);
+app.use('/owner-requests', ownerRequestRoutes);
 app.use('/ical', icalRoutes);
 app.use('/dynamic-fields', dynamicFieldRoutes);
 app.use('/booking-charges', bookingChargeRoutes);
 app.use('/checkout-fields', checkoutFieldRoutes);
 
 // Web app (Next.js) — after mobile/admin routes
-app.use('/api/web/properties',publicFormLimiter,webPropertiesRoutes);
+app.post('/api/web/properties/:id/reviews',publicFormLimiter);
+app.use('/api/web/properties',webPropertiesRoutes);
 app.use('/api/web/blog', webBlogRoutes);
 app.use('/api/web/locations', webLocationsRoutes);
 app.use('/api/web/wishlist', webWishlistRoutes);
 app.use('/api/web/newsletter',publicFormLimiter,webNewsletterRoutes);
-app.use('/api/web/contact',publicFormLimiter,webContactRoutes);
+app.post('/api/web/contact',publicFormLimiter);
+app.use('/api/web/contact',webContactRoutes);
 app.use('/api/web/pricing', webPricingRoutes);
 app.use('/api/web/hosts', webHostsRoutes);
 app.use('/api/web/page-heroes', webPageHeroRoutes);
@@ -165,7 +170,7 @@ app.use((req, res) => {
 
 // Error Handler
 app.use((err, req, res, next) => {
-    console.error('Error:', err);
+    console.error('Error:', err.status && err.status < 500 ? err.message : err.name);
     res.status(err.status || 500).json({
         success: false,
         message: (err.status||500)<500 ? (err.message||'Invalid request.') : 'Internal server error',

@@ -21,15 +21,15 @@ function makeLimiter({ windowMs, max, message, skip }) {
 
 /**
  * Public read paths used heavily by Next.js SSR and shared NAT IPs.
- * Skipping these avoids false 429s without weakening write/auth protections.
+ * These receive a separate, higher read budget; they are not unlimited.
  */
 function isPublicReadGet(req) {
-    if (req.method !== 'GET') return false;
+    if (!['GET','HEAD'].includes(req.method)) return false;
     const path = req.path || '';
     return (
         path === '/' ||
-        path.startsWith('/api/web') ||
-        path.startsWith('/uploads') ||
+        (path === '/api/web' || path.startsWith('/api/web/')) ||
+        (path === '/uploads' || path.startsWith('/uploads/')) ||
         path === '/health' ||
         path === '/healthz'
     );
@@ -39,8 +39,8 @@ function isPublicReadGet(req) {
  * Global limiter — applied to every request.
  * 2000 requests per IP per 15 minutes (public GETs skipped).
  */
-const publicReadLimiter=makeLimiter({windowMs:15*60*1000,max:6000,skip:req=>!isPublicReadGet(req)||req.path==='/'||req.path==='/health'||req.path==='/healthz',message:'Too many public requests. Please try again shortly.'});
-const publicFormLimiter=makeLimiter({windowMs:15*60*1000,max:40,skip:req=>['GET','HEAD','OPTIONS'].includes(req.method)||!!req.headers.authorization,message:'Too many form submissions. Please wait before trying again.'});
+const publicReadLimiter=makeLimiter({windowMs:15*60*1000,max:6000,skip:req=>!isPublicReadGet(req),message:'Too many public requests. Please try again shortly.'});
+const publicFormLimiter=makeLimiter({windowMs:15*60*1000,max:40,skip:req=>['GET','HEAD','OPTIONS'].includes(req.method),message:'Too many form submissions. Please wait before trying again.'});
 const captchaLimiter=makeLimiter({windowMs:15*60*1000,max:100,message:'Too many security-code requests. Please wait before trying again.'});
 const globalLimiter = makeLimiter({
     windowMs: 15 * 60 * 1000,

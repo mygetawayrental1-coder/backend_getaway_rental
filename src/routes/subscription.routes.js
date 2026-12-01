@@ -15,8 +15,8 @@ const couponLimiter = rateLimit({
 
 // Public routes
 router.get('/billing-config',subscriptionController.billingConfig);
-router.get('/plans', subscriptionController.getAllPlans);
-router.get('/plans/:id', subscriptionController.getPlanById);
+router.get('/plans', optionalAuth, subscriptionController.getAllPlans);
+router.get('/plans/:id', optionalAuth, subscriptionController.getPlanById);
 router.post('/validate-coupon', couponLimiter, optionalAuth, couponController.validateCoupon);
 
 // Admin only - plan management

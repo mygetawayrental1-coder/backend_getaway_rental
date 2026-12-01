@@ -1,11 +1,8 @@
 const prisma = require('../config/database');
 const entitlement=require('../services/propertyEntitlements.service');
+const {isConversationGuest,existingConversationWhere,bookingLinkAllowed,senderEmailFor}=require('../services/messageAccess.service');
 const { getPagination, formatPaginatedResponse, stringifyJsonField, parseJsonField } = require('../utils/helpers');
 const { createTypedNotification, NOTIFICATION_TYPES } = require('../services/notification.service');
-
-function normalizeEmail(email) {
-    return email ? String(email).trim().toLowerCase() : null;
-}
 
 async function resolveProperty(propertyId) {
     return prisma.property.findFirst({
@@ -31,29 +28,6 @@ function isConversationOwner(user, conversation) {
     return user && conversation.ownerId === user.id;
 }
 
-function isConversationGuest(user, conversation) {
-    if (!user) return false;
-    if (conversation.guestId && conversation.guestId === user.id) return true;
-    if (
-        conversation.guestEmail &&
-        user.email &&
-        normalizeEmail(conversation.guestEmail) === normalizeEmail(user.email)
-    ) {
-        return true;
-    }
-    return false;
-}
-
-function isAnonymousGuest(conversation, senderEmail) {
-    const email = normalizeEmail(senderEmail);
-    return (
-        !conversation.guestId &&
-        email &&
-        conversation.guestEmail &&
-        normalizeEmail(conversation.guestEmail) === email
-    );
-}
-
 function canAccessConversation(user, conversation) {
     if (!conversation) return false;
     if (user?.role === 'ADMIN') return true;
@@ -62,22 +36,9 @@ function canAccessConversation(user, conversation) {
     return false;
 }
 
-async function findExistingConversation(propertyId, ownerId, guestId, guestEmail) {
-    if (guestId) {
-        const byGuestId = await prisma.conversation.findFirst({
-            where: { propertyId, ownerId, guestId },
-        });
-        if (byGuestId) return byGuestId;
-    }
-
-    const email = normalizeEmail(guestEmail);
-    if (email) {
-        return prisma.conversation.findFirst({
-            where: { propertyId, ownerId, guestEmail: email },
-        });
-    }
-
-    return null;
+async function findExistingConversation(propertyId,ownerId,user) {
+    const where=existingConversationWhere(propertyId,ownerId,user);
+    return where?prisma.conversation.findFirst({where}):null;
 }
 
 async function notifyMessageRecipient(conversation, property, senderLabel, receiverUserId) {
@@ -123,7 +84,7 @@ const getOrCreateConversation = async (req, res) => {
         }
 
         const guestId = req.user?.id || null;
-        const guestEmailNorm = normalizeEmail(senderEmail) || normalizeEmail(req.user?.email);
+        const guestEmailNorm = senderEmailFor(req.user,senderEmail);
 
         if (!guestId && !guestEmailNorm) {
             return res.status(400).json({
@@ -139,26 +100,25 @@ const getOrCreateConversation = async (req, res) => {
             });
         }
 
+        let linkedBookingId = null;
         if (bookingId) {
+            if (!req.user) return res.status(403).json({success:false,message:'Sign in to link a booking.'});
             const booking = await prisma.booking.findFirst({
                 where: {
                     OR: [{ id: bookingId }, { bookingId }],
                     propertyId: property.id,
                 },
             });
-            if (!booking) {
-                return res.status(400).json({
-                    success: false,
-                    message: 'Invalid bookingId for this property.',
-                });
+            if (!bookingLinkAllowed(req.user,booking,property.id)) {
+                return res.status(404).json({success:false,message:'Booking not found.'});
             }
+            linkedBookingId=booking.id;
         }
 
         let conversation = await findExistingConversation(
             property.id,
             property.ownerId,
-            guestId,
-            guestEmailNorm,
+            req.user,
         );
 
         const senderDisplayName = req.user
@@ -184,7 +144,7 @@ const getOrCreateConversation = async (req, res) => {
             conversation = await prisma.conversation.create({
                 data: {
                     propertyId: property.id,
-                    bookingId: bookingId || null,
+                    bookingId: linkedBookingId,
                     ownerId: property.ownerId,
                     guestId,
                     guestEmail: guestEmailNorm,
@@ -209,7 +169,7 @@ const getOrCreateConversation = async (req, res) => {
                 where: { id: conversation.id },
                 data: {
                     lastMessageAt: new Date(),
-                    bookingId: bookingId || undefined,
+                    bookingId: linkedBookingId || undefined,
                 },
                 include: {
                     property: { select: { propertyName: true, slug: true } },
@@ -266,9 +226,6 @@ const getConversations = async (req, res) => {
             where = {
                 OR: [
                     { guestId: user.id },
-                    ...(user.email
-                        ? [{ guestEmail: normalizeEmail(user.email) }]
-                        : []),
                 ],
             };
         }

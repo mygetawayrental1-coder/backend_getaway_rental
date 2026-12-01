@@ -1,5 +1,6 @@
 const prisma = require('../../config/database');
 const {configuredRanking,rankedPage}=require('../../services/rankedPropertySearch.service');
+const {publicReview}=require('../../services/publicProperty.service');
 const entitlement=require('../../services/propertyEntitlements.service');
 const { verifyCaptcha } = require('../captcha.controller');
 const {
@@ -460,7 +461,7 @@ exports.createReview = async (req, res) => {
         res.status(201).json({
             success: true,
             message: 'Thanks — your review was sent to the property owner.',
-            review,
+            review: publicReview(review),
         });
     } catch (error) {
         console.error('[web/properties] reviews post', error);
