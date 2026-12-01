@@ -32,7 +32,7 @@ const uploadPropertyImages=(req,res,next)=>{
         try{await validateAndPublishPropertyImages(files,uploadDir,sanitizeUploadSubfolder(req.query.folder));}
         catch(error){return next(error);}
         // On an explicit failed listing write, remove only files from this request.
-        res.once('finish',()=>{if(res.statusCode>=400)void require('../services/propertyImageUpload.service').cleanupFiles(files);});
+        res.once('finish',()=>{if(res.statusCode>=400&&!req.propertyImagesCommitted)void require('../services/propertyImageUpload.service').cleanupFiles(files);});
         next();
     });
 };
