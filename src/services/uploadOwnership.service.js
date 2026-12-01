@@ -4,7 +4,7 @@ function accountPrefix(userId){
  return 'accounts/'+createHash('sha256').update(userId).digest('hex');
 }
 function uploadKey(raw){
- if(typeof raw!=='string'||raw.length>600||!raw)return null;
+ if(typeof raw!=='string'||raw.length>800||!raw)return null;
  const parts=raw.split('/');
  if(parts.length>12||parts.some(p=>!p||p==='.'||p==='..'))return null;
  if(parts.slice(0,-1).some(p=>!/^[A-Za-z0-9_-]{1,64}$/.test(p)))return null;
