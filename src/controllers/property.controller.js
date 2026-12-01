@@ -93,6 +93,7 @@ const getAvailability = async (req, res) => {
                 message: 'Invalid startDate or endDate.',
             });
         }
+        if((rangeEnd-rangeStart)/86400000>730)return res.status(400).json({success:false,message:'Availability range cannot exceed 730 days.'});
         if (rangeStart > rangeEnd) {
             return res.status(400).json({
                 success: false,
@@ -744,7 +745,7 @@ const getPropertyById = async (req, res) => {
                 bookedDates: bookedDates.map(b => ({
                     checkin: b.checkin,
                     checkout: b.checkout,
-                    bookingId: b.bookingId,
+                    ...(privileged?{bookingId:b.bookingId}:{}),
                 })),
             },
         });

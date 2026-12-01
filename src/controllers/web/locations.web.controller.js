@@ -1,4 +1,5 @@
 const prisma = require('../../config/database');
+const {configuredRanking,rankedPage}=require('../../services/rankedPropertySearch.service');
 const entitlement=require('../../services/propertyEntitlements.service');
 const {
     formatPropertiesResponse,
@@ -98,57 +99,10 @@ exports.getLocationProperties = async (req, res) => {
 
         const pagination = getPagination(page, limit);
         const where = await propertyLocationWhere(location);
-        const orderBy = buildOrder(sort);
-
-        const [rows, total] = await Promise.all([
-            prisma.property.findMany({
-                where,
-                skip: pagination.skip,
-                take: pagination.take,
-                orderBy,
-                include: {
-                    owner: {
-                        select: {
-                            id: true,
-                            email: true,
-                            firstName: true,
-                            lastName: true,
-                            profilePic: true,
-                            phoneNumber: true,
-                            about: true,
-                            createdAt: true,
-                        },
-                    },
-                    catalogLocation: true,
-                },
-            }),
-            prisma.property.count({ where }),
-        ]);
-
-        let properties = formatPropertiesResponse(await entitlement.publicRows(rows));
-
-        if (!sort || sort === 'newest') {
-            const locKey = String(location.slug || location.name || '').trim().toLowerCase();
-            if (locKey) {
-                try {
-                    const row = await prisma.siteSettings.findUnique({ where: { key: 'destination_order' } });
-                    if (row) {
-                        const orderData = JSON.parse(row.value);
-                        const rankingIds = orderData[locKey] || orderData[locKey.replace(/\s+/g, '-')];
-                        if (Array.isArray(rankingIds) && rankingIds.length) {
-                            const rankMap = new Map(rankingIds.map((id, index) => [String(id), index]));
-                            properties = [...properties].sort((a, b) => {
-                                const rankA = rankMap.has(String(a.id)) ? rankMap.get(String(a.id)) : (rankMap.has(String(a.propertyId)) ? rankMap.get(String(a.propertyId)) : 999999);
-                                const rankB = rankMap.has(String(b.id)) ? rankMap.get(String(b.id)) : (rankMap.has(String(b.propertyId)) ? rankMap.get(String(b.propertyId)) : 999999);
-                                return rankA - rankB;
-                            });
-                        }
-                    }
-                } catch (err) {
-                    console.error('[web/locations] destination custom order error:', err);
-                }
-            }
-        }
+        const orderBy=buildOrder(sort);
+        const ranking=(!sort||sort==='newest')?await configuredRanking(prisma,'destination_order',String(location.slug||location.name||'')):[];
+        const [rows,total]=await prisma.$transaction(tx=>rankedPage(tx,{where,orderBy,include:{owner:{select:{id:true,firstName:true,lastName:true,profilePic:true,about:true,createdAt:true}},catalogLocation:true},pagination,ranking}),{isolationLevel:'RepeatableRead'});
+        const properties=formatPropertiesResponse(await entitlement.publicRows(rows));
 
         const totalPages = Math.ceil(total / pagination.limit) || 1;
 

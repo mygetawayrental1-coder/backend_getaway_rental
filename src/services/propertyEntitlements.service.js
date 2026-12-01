@@ -1,6 +1,7 @@
 const prisma=require('../config/database');
 const {activeWhere}=require('./billingPeriod.service');
 const {error}=require('./checkoutPolicy');
+const {publicProperty}=require('./publicProperty.service');
 const enabled=()=>process.env.V21_ENTITLEMENTS_ENABLED==='true';
 function publicWhere(extra={},feature){
   const active=activeWhere();
@@ -56,7 +57,9 @@ async function publicRows(rows,tx=prisma){
   ]);
   const ent=new Map(subs.map(s=>[s.userId,require('./subscriptionAccess.service').planEntitlements(s.plan)]));
   for(const u of users)if(u.role==='ADMIN')ent.set(u.id,{admin:true});
-  return rows.filter(p=>map.has(p.id)&&ent.has(map.get(p.id))).map(p=>enabled()?project(p,ent.get(map.get(p.id))):p);
+  const permitted=rows.filter(p=>map.has(p.id)&&ent.has(map.get(p.id)));
+  const names=permitted.some(p=>p.customFields)?(await tx.dynamicField.findMany({where:{isActive:true},select:{name:true}})).map(f=>f.name):[];
+  return permitted.map(p=>publicProperty(enabled()?project(p,ent.get(map.get(p.id))):p,names));
 }
 async function chooseListings(userId,ids){
   if(!enabled())throw error(503,'Listing selection is not enabled.');

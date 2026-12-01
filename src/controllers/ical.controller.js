@@ -47,8 +47,7 @@ exports.importIcs = async (req, res) => {
         console.error('Error in importIcs controller:', error);
         return res.status(500).json({
             success: false,
-            message: 'An error occurred during ICS import.',
-            error: error.message
+            message: 'An error occurred during ICS import.'
         });
     }
 };
@@ -60,7 +59,7 @@ exports.exportIcs = async (req, res) => {
         // Remove .ics extension if it was included in the route param
         const cleanedPropertyId = propertyId.replace('.ics', '');
 
-        if(entitlement.enabled())await entitlement.assertPublic(cleanedPropertyId);
+        await entitlement.assertPublic(cleanedPropertyId);
         const icsString = await icalService.exportForProperty(cleanedPropertyId);
 
         res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
@@ -80,7 +79,7 @@ exports.exportIcs = async (req, res) => {
 exports.getBookedDates = async (req, res) => {
     try {
         const { propertyId } = req.params;
-        if(entitlement.enabled())await entitlement.assertPublic(propertyId);
+        await entitlement.assertPublic(propertyId);
         const bookedDates = await icalService.getBookedDatesForProperty(propertyId);
 
         return res.status(200).json({

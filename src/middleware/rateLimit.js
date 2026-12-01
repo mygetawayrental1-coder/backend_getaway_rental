@@ -39,6 +39,9 @@ function isPublicReadGet(req) {
  * Global limiter — applied to every request.
  * 2000 requests per IP per 15 minutes (public GETs skipped).
  */
+const publicReadLimiter=makeLimiter({windowMs:15*60*1000,max:6000,skip:req=>!isPublicReadGet(req)||req.path==='/'||req.path==='/health'||req.path==='/healthz',message:'Too many public requests. Please try again shortly.'});
+const publicFormLimiter=makeLimiter({windowMs:15*60*1000,max:40,skip:req=>['GET','HEAD','OPTIONS'].includes(req.method)||!!req.headers.authorization,message:'Too many form submissions. Please wait before trying again.'});
+const captchaLimiter=makeLimiter({windowMs:15*60*1000,max:100,message:'Too many security-code requests. Please wait before trying again.'});
 const globalLimiter = makeLimiter({
     windowMs: 15 * 60 * 1000,
     max: 2000,
@@ -104,5 +107,5 @@ module.exports = {
     bookingLimiter,
     uploadLimiter,
     guestRequestLimiter,
-    paymentLimiter,
+    paymentLimiter,publicReadLimiter,publicFormLimiter,captchaLimiter,
 };

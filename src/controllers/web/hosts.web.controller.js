@@ -1,4 +1,5 @@
 const prisma = require('../../config/database');
+const {publicReview}=require('../../services/publicProperty.service');
 const entitlement=require('../../services/propertyEntitlements.service');
 const { formatPropertiesResponse, getPagination, formatPaginatedResponse } = require('../../utils/helpers');
 
@@ -16,10 +17,11 @@ exports.getHostProfile = async (req, res) => {
                 profilePic: true,
                 about: true,
                 role: true,
+                isActive: true,
             },
         });
 
-        if (!user || user.role === 'END_USER') {
+        if (!user || !user.isActive || user.role === 'END_USER') {
             return res.status(404).json({ success: false, message: 'Owner not found.' });
         }
 
@@ -65,10 +67,10 @@ exports.getHostReviews = async (req, res) => {
 
         const user = await prisma.user.findUnique({
             where: { id: userId },
-            select: { id: true, role: true },
+            select: { id: true, role: true,isActive:true },
         });
 
-        if (!user || user.role === 'END_USER') {
+        if (!user || !user.isActive || user.role === 'END_USER') {
             return res.status(404).json({ success: false, message: 'Owner not found.' });
         }
 
@@ -99,7 +101,7 @@ exports.getHostReviews = async (req, res) => {
 
         res.json({
             success: true,
-            ...formatPaginatedResponse(reviews, total, pagination.page, pagination.limit),
+            ...formatPaginatedResponse(reviews.map(publicReview), total, pagination.page, pagination.limit),
         });
     } catch (error) {
         console.error('[web/hosts] reviews', error);
