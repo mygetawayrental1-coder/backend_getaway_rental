@@ -1,4 +1,5 @@
-const { upload } = require('../config/storage');
+const { upload,uploadDir,sanitizeUploadSubfolder } = require('../config/storage');
+const {validateAndPublishPropertyImages}=require('../services/propertyImageUpload.service');
 
 // Single file upload middleware
 const uploadSingle = upload.single('file');
@@ -22,9 +23,24 @@ const uploadMultiple = (req, res, next) => {
     });
 };
 
+// Staging files are not publicly served. Validate the entire property image batch before publication.
+const uploadPropertyImages=(req,res,next)=>{
+    req.propertyImageUpload=true;
+    uploadMultiple(req,res,async err=>{
+        if(err)return next(err);
+        const files=req.files||[];
+        try{await validateAndPublishPropertyImages(files,uploadDir,sanitizeUploadSubfolder(req.query.folder));}
+        catch(error){return next(error);}
+        // On an explicit failed listing write, remove only files from this request.
+        res.once('finish',()=>{if(res.statusCode>=400)void require('../services/propertyImageUpload.service').cleanupFiles(files);});
+        next();
+    });
+};
+
 // Handle upload errors
 const handleUploadError = (err, req, res, next) => {
     if (err) {
+        if(err.status===400||err.status===503)return res.status(err.status).json({success:false,message:err.message});
         if (err.code === 'LIMIT_FILE_SIZE') {
             return res.status(400).json({
                 success: false,
@@ -58,5 +74,6 @@ const handleUploadError = (err, req, res, next) => {
 module.exports = {
     uploadSingle,
     uploadMultiple,
+    uploadPropertyImages,
     handleUploadError,
 };

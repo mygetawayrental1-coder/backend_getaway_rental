@@ -81,7 +81,7 @@ const createInquiry = async (req, res) => {
         });
 
         };
-        const inquiry=entitlement.enabled()?await require('../services/checkoutEngine.service').locked(property.ownerId,createInquiryRow):await createInquiryRow(prisma);
+        const inquiry=await require('../services/checkoutEngine.service').locked(property.ownerId,createInquiryRow);
         // Send notification to owner
         try {
             await sendInquiryNotification(property.owner.email, {
@@ -307,7 +307,7 @@ const acceptInquiry = async (req, res) => {
             if(req.user.role!=='ADMIN')await entitlement.assertNewBooking(inquiry.propertyId,tx);
             return tx.inquiry.update({where:{id:inquiry.id},data:{status:'ACCEPTED'}});
         };
-        const updated=entitlement.enabled()?await require('../services/checkoutEngine.service').locked(inquiry.property.ownerId,accept):await accept(prisma);
+        const updated=await require('../services/checkoutEngine.service').locked(inquiry.property.ownerId,accept);
 
         try {
             if (updated.checkin && updated.checkout && updated.propertyId) {

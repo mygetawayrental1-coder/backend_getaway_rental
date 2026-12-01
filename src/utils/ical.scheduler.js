@@ -11,7 +11,7 @@ const startIcalScheduler = () => {
             // Fetch all properties that have configured icalUrls (not null and not empty)
             const properties = await prisma.property.findMany({
                 where: {
-                    icalUrls: { not: null }
+                    status: 'Active', icalUrls: { not: null }
                 }
             });
 

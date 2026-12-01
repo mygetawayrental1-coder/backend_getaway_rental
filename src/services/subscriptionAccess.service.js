@@ -19,7 +19,7 @@ async function getActiveSubscription(userId,tx=prisma) {
 }
 
 async function countOwnerProperties(userId,tx=prisma) {
-    return tx.property.count({ where: { ownerId: userId,...(require('./propertyEntitlements.service').enabled()?{status:'Active',listingPausedByPlan:false,ownerPublicationPaused:false}:{}) } });
+    return tx.property.count({ where: { ownerId: userId,...(require('./propertyEntitlements.service').enabled()?{status:'Active',listingPausedByPlan:false,ownerPublicationPaused:false}:{status:{not:'Deleted'}}) } });
 }
 
 function countIcalEntries(icalUrls) {
@@ -248,7 +248,7 @@ async function getSubscriptionSummary(userId) {
     const maxProperties = subscription?.plan?.maxProperties ?? 0;
     const entitlements = planEntitlements(subscription?.plan);
     const entitlementMode=require('./propertyEntitlements.service').enabled();
-    const savedListingCount=entitlementMode?await prisma.property.count({where:{ownerId:userId}}):listingCount;
+    const savedListingCount=entitlementMode?await prisma.property.count({where:{ownerId:userId,status:{not:'Deleted'}}}):listingCount;
     const hasBookingObligations=entitlementMode?!!(await prisma.booking.findFirst({where:{property:{ownerId:userId},status:{in:['CONFIRMED','ONGOING','COMPLETED','CANCELLED']}},select:{id:true}})):false;
 
     return {
