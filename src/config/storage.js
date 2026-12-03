@@ -23,7 +23,7 @@ function sanitizeUploadSubfolder(folder) {
 const storage = multer.diskStorage({
     destination: function (req, file, cb) {
         const sub = sanitizeUploadSubfolder(req.query.folder);
-        const destPath = path.resolve(uploadDir, sub);
+        const destPath = path.resolve(uploadDir, req.propertyImageUpload ? '.incoming' : sub);
         const root = path.resolve(uploadDir);
         if (!destPath.startsWith(root + path.sep) && destPath !== root) {
             return cb(new Error('Invalid upload folder.'));
@@ -69,6 +69,7 @@ const upload = multer({
     storage: storage,
     limits: {
         fileSize: 10 * 1024 * 1024, // 10MB limit
+        files: 50,
     },
     fileFilter: function (req, file, cb) {
         const ext = path.extname(file.originalname || '').toLowerCase();

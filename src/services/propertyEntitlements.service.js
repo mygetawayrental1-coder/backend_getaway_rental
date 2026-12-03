@@ -3,9 +3,8 @@ const {activeWhere}=require('./billingPeriod.service');
 const {error}=require('./checkoutPolicy');
 const enabled=()=>process.env.V21_ENTITLEMENTS_ENABLED==='true';
 function publicWhere(extra={},feature){
-  if(!enabled())return {AND:[{status:'Active'},extra]};
   const active=activeWhere();
-  if(feature)active.plan={is:{[feature]:true}};
+  if(feature&&enabled())active.plan={is:{[feature]:true}};
   return {AND:[extra,{status:'Active',ownerPublicationPaused:false,listingPausedByPlan:false,owner:{is:{isActive:true,OR:[{role:'ADMIN'},{subscriptions:{some:active}}]}}}]};
 }
 async function assertPublic(id,tx=prisma,feature){
@@ -45,7 +44,6 @@ function project(property,ent){
   return p;
 }
 async function publicRows(rows,tx=prisma){
-  if(!enabled())return rows;
   if(!rows.length)return [];
   // Re-check visibility at serialization, including clock-based expiry. Do not leak a
   // listing that changed between the catalog query and the serialization step.
@@ -58,7 +56,7 @@ async function publicRows(rows,tx=prisma){
   ]);
   const ent=new Map(subs.map(s=>[s.userId,require('./subscriptionAccess.service').planEntitlements(s.plan)]));
   for(const u of users)if(u.role==='ADMIN')ent.set(u.id,{admin:true});
-  return rows.filter(p=>map.has(p.id)&&ent.has(map.get(p.id))).map(p=>project(p,ent.get(map.get(p.id))));
+  return rows.filter(p=>map.has(p.id)&&ent.has(map.get(p.id))).map(p=>enabled()?project(p,ent.get(map.get(p.id))):p);
 }
 async function chooseListings(userId,ids){
   if(!enabled())throw error(503,'Listing selection is not enabled.');
@@ -72,20 +70,18 @@ async function chooseListings(userId,ids){
     if(ids.length!==Math.min(rows.length,ent.maxProperties))throw error(400,'Select exactly the number of listings available under your plan.');
     await tx.property.updateMany({where:{ownerId:userId,listingPriority:{not:0}},data:{listingPriority:0}});
     if(ids.length)await tx.property.updateMany({where:{ownerId:userId,id:{in:ids}},data:{listingPriority:1}});
-    return tx.property.findMany({where:{ownerId:userId},orderBy:[{listingPriority:'desc'},{createdAt:'asc'},{id:'asc'}]});
+    return tx.property.findMany({where:{ownerId:userId,status:{not:'Deleted'}},orderBy:[{listingPriority:'desc'},{createdAt:'asc'},{id:'asc'}]});
   });
 }
 async function assertNewBooking(propertyId,tx=prisma){
-  if(!enabled())return;
   await assertPublic(propertyId,tx,'bookingManagement');
 }
 async function assertCalendar(propertyId,source,url,tx=prisma){
-  if(!enabled())return;
   const property=await tx.property.findUnique({where:{id:propertyId}});
   if(!property)throw error(404,'Property not found.');
   const ent=await getEntitlements(property.ownerId,tx);
   const allowed=allowedCalendars(property,ent);
-  if(!ent||property.status!=='Active'||property.ownerPublicationPaused||property.listingPausedByPlan||(!ent.admin&&allowed[source]!==url))throw error(403,'This calendar connection is paused or not included in your plan.');
+  if(!ent||property.status!=='Active'||property.ownerPublicationPaused||property.listingPausedByPlan|| (enabled()&&!ent.admin&&allowed[source]!==url))throw error(403,'This calendar connection is paused or not included in your plan.');
 }
 function changedPayload(previous,next){
   const same=(a,b)=>JSON.stringify(decoded(a,a))===JSON.stringify(decoded(b,b));

@@ -67,6 +67,7 @@ async function assertPropertyOwner(req, res, property) {
         res.status(403).json({ success: false, message: 'Access denied.' });
         return false;
     }
+    if(property.status==='Deleted'){res.status(409).json({success:false,message:'Archived properties cannot be modified.'});return false;}
     return true;
 }
 
@@ -105,7 +106,7 @@ const getAvailability = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Property not found.' });
         }
 
-        if(entitlement.enabled()&&!(await prisma.property.findFirst({where:entitlement.publicWhere({id:property.id}),select:{id:true}})))return res.status(404).json({success:false,message:'Property not found.'});
+        if(!(await prisma.property.findFirst({where:entitlement.publicWhere({id:property.id}),select:{id:true}})))return res.status(404).json({success:false,message:'Property not found.'});
         const [ownerBlocks, bookingBlocks, acceptedRequests, icalBlocks] = await Promise.all([
             prisma.propertyAvailability.findMany({
                 where: {
@@ -576,6 +577,7 @@ const createProperty = async (req, res) => {
         };
         const createdId=entitlement.enabled()?await require('../services/checkoutEngine.service').locked(ownerId,write):await prisma.$transaction(write,{maxWait:10000,timeout:30000});
 
+        req.propertyImagesCommitted=true;
         const property = await prisma.property.findUnique({
             where: { id: createdId },
             include: {
@@ -655,7 +657,7 @@ const getAllProperties = async (req, res) => {
             where.status = 'Active';
         }
 
-        const filter=(!isAdmin&&req.user?.role!=='OWNER')?entitlement.publicWhere(where):where;
+        const filter=(!isAdmin&&req.user?.role!=='OWNER')?entitlement.publicWhere(where):{AND:[where,{status:{not:'Deleted'}}]};
         const [properties, total] = await Promise.all([
             prisma.property.findMany({
                 where:filter,
@@ -763,7 +765,7 @@ const getMyProperties = async (req, res) => {
         const { page, limit, status, search } = req.query;
         const pagination = getPagination(page, limit);
 
-        const where = { ownerId: req.user.id };
+        const where = { ownerId: req.user.id, AND:[{status:{not:'Deleted'}}] };
         if (status) where.status = status;
         if (search) {
             where.OR = [
@@ -829,7 +831,7 @@ const getPropertiesByEmail = async (req, res) => {
         }
 
         const properties = await prisma.property.findMany({
-            where: { ownerId: owner.id },
+            where: { ownerId: owner.id,status:{not:'Deleted'} },
             orderBy: { createdAt: 'desc' },
             include: SEASONAL_INCLUDE,
         });
@@ -874,6 +876,8 @@ const updateProperty = async (req, res) => {
             });
         }
 
+        if(property.status==='Deleted')return res.status(409).json({success:false,message:'Archived listings cannot be modified.'});
+        if(updateData.status!==undefined&&req.user.role==='ADMIN'&&!['Active','Inactive','Pending'].includes(updateData.status))return res.status(400).json({success:false,message:'Invalid listing status. Use deletion to archive a listing.'});
         const data = {};
         const fields = [
             'propertyName', 'location', 'state', 'country', 'latitude', 'longitude',
@@ -1073,8 +1077,9 @@ const updateProperty = async (req, res) => {
         }
 
         const write=async (tx) => {
+                const fresh=await tx.property.findUnique({where:{id:property.id}});
+                if(!fresh||fresh.status==='Deleted')throw Object.assign(Error('Archived listings cannot be modified.'),{status:409});
                 if(entitlement.enabled()&&req.user.role!=='ADMIN'){
-                    const fresh=await tx.property.findUnique({where:{id:property.id}});
                     if(!fresh||fresh.ownerId!==req.user.id)throw Object.assign(new Error('Access denied.'),{status:403});
                     if(fresh.updatedAt.getTime()!==property.updatedAt.getTime())throw Object.assign(new Error('Listing changed. Refresh before saving.'),{status:409});
                     const check=await assertListingPayload(req.user.id,entitlement.changedPayload(fresh,data),tx);
@@ -1088,8 +1093,8 @@ const updateProperty = async (req, res) => {
                     await syncSeasonalPrices(tx, property.id, seasonalToSync);
                 }
         };
-        if(entitlement.enabled())await require('../services/checkoutEngine.service').locked(property.ownerId,write);
-        else await prisma.$transaction(write,{maxWait:10000,timeout:30000});
+        await require('../services/checkoutEngine.service').locked(property.ownerId,write);
+        req.propertyImagesCommitted=true;
 
         const updated = await prisma.property.findUnique({
             where: { id: property.id },
@@ -1187,23 +1192,11 @@ const deleteProperty = async (req, res) => {
             });
         }
 
-        if(entitlement.enabled()){
-            const obligations=await prisma.booking.count({where:{propertyId:property.id,status:{in:['CONFIRMED','ONGOING']}}});
-            if(obligations)return res.status(409).json({success:false,message:'Existing guest bookings must be completed before this listing can be deleted.'});
-            if(req.user.role!=='ADMIN')return res.status(403).json({success:false,message:'Contact support to remove a property permanently. Subscription changes do not delete your data.'});
-        }
-        await prisma.property.delete({ where: { id: property.id } });
-
-        res.json({
-            success: true,
-            message: 'Property deleted successfully.',
-        });
+        await require('../services/checkoutEngine.service').locked(property.ownerId,tx=>require('../services/propertyArchive.service').archiveProperty(tx,property.id,req.user));
+        res.json({success:true,message:'Property archived. Existing booking and payment history is preserved.'});
     } catch (error) {
         console.error('Delete property error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Failed to delete property.',
-        });
+        res.status(error.status||500).json({success:false,message:error.status?error.message:'Failed to archive property.'});
     }
 };
 
@@ -1297,13 +1290,14 @@ const toggleFeatured = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Property not found.' });
         }
 
+        if(property.status==='Deleted')return res.status(409).json({success:false,message:'Archived listings cannot be featured.'});
         const isFeatured =
             req.body.isFeatured !== undefined
                 ? Boolean(req.body.isFeatured)
                 : !property.isFeatured;
 
         const updated = await prisma.property.update({
-            where: { id: property.id },
+            where: { id: property.id,status:{not:'Deleted'} },
             data: { isFeatured },
             include: {
                 owner: {
