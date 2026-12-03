@@ -304,8 +304,6 @@ const acceptInquiry = async (req, res) => {
         }
 
         const accept=async tx=>{
-            const listing=await tx.property.findUnique({where:{id:inquiry.propertyId},select:{status:true}});
-            if(!listing||listing.status==='Deleted')throw Object.assign(new Error('Archived listings cannot accept inquiries.'),{status:409});
             if(req.user.role!=='ADMIN')await entitlement.assertNewBooking(inquiry.propertyId,tx);
             return tx.inquiry.update({where:{id:inquiry.id},data:{status:'ACCEPTED'}});
         };

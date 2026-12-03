@@ -1,41 +1,27 @@
-const { upload,uploadDir,sanitizeUploadSubfolder } = require('../config/storage');
-const {validateAndPublishPropertyImages}=require('../services/propertyImageUpload.service');
+const { upload,uploadDir,ownedUploadSubfolder } = require('../config/storage');
+const {validateAndPublishPropertyImages,cleanupFiles}=require('../services/propertyImageUpload.service');
 
-// Single file upload middleware
-const uploadSingle = upload.single('file');
-
-// Multiple files upload middleware (max 50 per field)
-// Accept both `files` and `images` keys for compatibility across clients.
-const uploadMultipleBase = upload.fields([
-    { name: 'files', maxCount: 50 },
-    { name: 'images', maxCount: 50 },
-]);
-
-const uploadMultiple = (req, res, next) => {
-    uploadMultipleBase(req, res, (err) => {
-        if (!err && req.files && !Array.isArray(req.files)) {
-            req.files = [
-                ...(req.files.files || []),
-                ...(req.files.images || []),
-            ];
-        }
-        next(err);
-    });
-};
-
-// Staging files are not publicly served. Validate the entire property image batch before publication.
-const uploadPropertyImages=(req,res,next)=>{
-    req.propertyImageUpload=true;
-    uploadMultiple(req,res,async err=>{
-        if(err)return next(err);
-        const files=req.files||[];
-        try{await validateAndPublishPropertyImages(files,uploadDir,sanitizeUploadSubfolder(req.query.folder));}
-        catch(error){return next(error);}
-        // On an explicit failed listing write, remove only files from this request.
-        res.once('finish',()=>{if(res.statusCode>=400&&!req.propertyImagesCommitted)void require('../services/propertyImageUpload.service').cleanupFiles(files);});
-        next();
-    });
-};
+// Stage every image path (including general uploads and profile photos). All
+// clients retain the same response shape and multipart field names.
+const uploadMultipleBase=upload.fields([{name:'files',maxCount:50},{name:'images',maxCount:50}]);
+function validatedUpload(parser){
+ return (req,res,next)=>{
+  req.propertyImageUpload=true;
+  parser(req,res,async err=>{
+   if(err)return next(err);
+   if(req.files&&!Array.isArray(req.files))req.files=[...(req.files.files||[]),...(req.files.images||[])];
+   const files=req.file?[req.file]:(req.files||[]);
+   try{if(files.length)await validateAndPublishPropertyImages(files,uploadDir,ownedUploadSubfolder(req));}
+   catch(error){return next(error);}
+   res.once('finish',()=>{if(res.statusCode>=400&&!req.propertyImagesCommitted)void cleanupFiles(files);});
+   next();
+  });
+ };
+}
+const uploadSingle=validatedUpload(upload.single('file'));
+const uploadMultiple=validatedUpload(uploadMultipleBase);
+const uploadPropertyImages=uploadMultiple;
+const uploadProfileImage=validatedUpload(upload.single('profilePic'));
 
 // Handle upload errors
 const handleUploadError = (err, req, res, next) => {
@@ -65,7 +51,6 @@ const handleUploadError = (err, req, res, next) => {
         return res.status(500).json({
             success: false,
             message: 'File upload failed.',
-            error: err.message,
         });
     }
     next();
@@ -75,5 +60,6 @@ module.exports = {
     uploadSingle,
     uploadMultiple,
     uploadPropertyImages,
+    uploadProfileImage,
     handleUploadError,
 };

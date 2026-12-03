@@ -103,7 +103,11 @@ function formatBookingRow(booking, { includeOwnerNotes = false } = {}) {
         delete rest.ownerNotes;
     }
     const images = parseJsonField(property?.images);
-    const paymentList = formatPayments(payments ?? (payment ? [payment] : []));
+    const paymentList = formatPayments(payments ?? (payment ? [payment] : [])).map(p=>{
+        if(includeOwnerNotes)return p;
+        const {gatewayData,transactionId,...safe}=p;
+        return safe;
+    });
     const latestPayment = paymentList.length > 0 ? paymentList[paymentList.length - 1] : null;
     return {
         ...rest,

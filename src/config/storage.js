@@ -2,6 +2,7 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const { v4: uuidv4 } = require('uuid');
+const {accountPrefix,uploadKey}=require('../services/uploadOwnership.service');
 
 // Ensure upload directory exists
 const uploadDir = process.env.UPLOAD_DIR || './uploads';
@@ -15,15 +16,18 @@ function sanitizeUploadSubfolder(folder) {
         return 'general';
     }
     const parts = folder.split(/[/\\]+/).filter(Boolean).map((p) => path.basename(p));
-    const safe = parts.filter((p) => /^[a-zA-Z0-9_-]{1,64}$/.test(p));
+    const safe = parts.filter((p) => /^[a-zA-Z0-9_-]{1,64}$/.test(p)).slice(0,8);
     return safe.length === 0 ? 'general' : path.join(...safe);
 }
+
+function ownedUploadSubfolder(req){return path.join(accountPrefix(req.user?.id),sanitizeUploadSubfolder(req.query?.folder));}
 
 // Configure local disk storage
 const storage = multer.diskStorage({
     destination: function (req, file, cb) {
-        const sub = sanitizeUploadSubfolder(req.query.folder);
-        const destPath = path.resolve(uploadDir, req.propertyImageUpload ? '.incoming' : sub);
+        // All image uploads must be validated in private staging before publication.
+        if(!req.user?.id||!req.propertyImageUpload)return cb(new Error('Authenticated staged upload required.'));
+        const destPath = path.resolve(uploadDir, '.incoming');
         const root = path.resolve(uploadDir);
         if (!destPath.startsWith(root + path.sep) && destPath !== root) {
             return cb(new Error('Invalid upload folder.'));
@@ -90,15 +94,9 @@ const upload = multer({
 // Delete file from local storage (relative key only; must stay under uploadDir)
 const deleteLocalFile = async (filePath) => {
     try {
-        const relative = String(filePath || '').replace(/\\/g, '/').trim();
-        if (!relative || relative.includes('..')) {
-            throw new Error('Invalid file path');
-        }
-        const segments = relative.split('/').filter(Boolean).map((s) => path.basename(s))
-            .filter((s) => s && s !== '.' && s !== '..');
-        if (segments.length === 0) {
-            throw new Error('Invalid file path');
-        }
+        const relative=uploadKey(filePath);
+        if(!relative)throw new Error('Invalid file key');
+        const segments=relative.split('/');
         const fullPath = path.resolve(uploadDir, ...segments);
         const root = path.resolve(uploadDir);
         if (!fullPath.startsWith(root + path.sep) && fullPath !== root) {
@@ -139,4 +137,5 @@ module.exports = {
     multerFileToPublicPath,
     uploadDir,
     sanitizeUploadSubfolder,
+    ownedUploadSubfolder,
 };

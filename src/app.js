@@ -1,5 +1,6 @@
 const express = require('express');
 const cors = require('cors');
+const {corsPolicy}=require('./config/corsPolicy');
 const morgan = require('morgan');
 const path = require('path');
 const {
@@ -8,7 +9,7 @@ const {
     bookingLimiter,
     uploadLimiter,
     guestRequestLimiter,
-    paymentLimiter,
+    paymentLimiter,publicReadLimiter,publicFormLimiter,captchaLimiter,
 } = require('./middleware/rateLimit');
 
 // Import routes
@@ -61,13 +62,13 @@ require('./services/recurringBilling.service').startRecovery();
 
 // Middleware
 app.use(morgan('tiny'));
-app.use(cors({
-    origin: '*',
-    credentials: true,
-}));
+app.disable('x-powered-by');
+app.use((req,res,next)=>{res.set('X-Content-Type-Options','nosniff');if(req.headers.authorization)res.set('Cache-Control','private, no-store');next();});
+app.use(cors(corsPolicy()));
 
-// Global rate limiter — 2000 requests / IP / 15 min (public GETs skipped)
+// General and higher-volume public-read budgets are mutually exclusive.
 app.use(globalLimiter);
+app.use(publicReadLimiter);
 
 // Clerk webhooks require raw body for signature verification (must be before express.json)
 app.use('/webhooks', webhookRoutes);
@@ -77,7 +78,7 @@ app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
 // Serve static files from uploads directory
 const uploadDir = process.env.UPLOAD_DIR || './uploads';
-app.use('/uploads', express.static(path.resolve(uploadDir)));
+app.use('/uploads', express.static(path.resolve(uploadDir),{dotfiles:'deny',index:false,redirect:false}));
 
 // Health check
 app.get('/', (req, res) => {
@@ -117,7 +118,10 @@ app.get('/', (req, res) => {
 // API Routes (mobile + admin)
 // Route-specific rate limiters are applied before each sensitive router.
 app.use('/auth', authLimiter, authRoutes);
+app.post('/properties/create-property',uploadLimiter);
+app.put('/properties/:id',uploadLimiter);
 app.use('/properties', propertyRoutes);
+app.post('/inquiries/create',publicFormLimiter);
 app.use('/inquiries', inquiryRoutes);
 app.use('/users', userRoutes);
 app.use('/user', userRoutes); // Alias for mobile app compatibility
@@ -126,15 +130,17 @@ app.use('/subscriptions', subscriptionRoutes);
 app.use('/payments', paymentLimiter, paymentRoutes);
 app.use('/uploads', uploadLimiter, uploadRoutes);
 app.use('/dashboard', dashboardRoutes);
-app.use('/captcha', captchaRoutes);
+app.use('/captcha',captchaLimiter, captchaRoutes);
 app.use('/guest-requests', guestRequestLimiter, guestRequestRoutes);
 app.use('/bookings', bookingLimiter, bookingRoutes);
 app.use('/notifications', notificationRoutes);
 app.use('/payouts', payoutRoutes);
+app.post('/messages/conversations',publicFormLimiter);
 app.use('/messages', messageRoutes);
 app.use('/support', supportRoutes);
 app.use('/coupons', couponRoutes);
 app.use('/reviews', reviewRoutes);
+app.post('/owner-requests/custom-pricing/guest',publicFormLimiter);
 app.use('/owner-requests', ownerRequestRoutes);
 app.use('/ical', icalRoutes);
 app.use('/dynamic-fields', dynamicFieldRoutes);
@@ -142,12 +148,14 @@ app.use('/booking-charges', bookingChargeRoutes);
 app.use('/checkout-fields', checkoutFieldRoutes);
 
 // Web app (Next.js) — after mobile/admin routes
-app.use('/api/web/properties', webPropertiesRoutes);
+app.post('/api/web/properties/:id/reviews',publicFormLimiter);
+app.use('/api/web/properties',webPropertiesRoutes);
 app.use('/api/web/blog', webBlogRoutes);
 app.use('/api/web/locations', webLocationsRoutes);
 app.use('/api/web/wishlist', webWishlistRoutes);
-app.use('/api/web/newsletter', webNewsletterRoutes);
-app.use('/api/web/contact', webContactRoutes);
+app.use('/api/web/newsletter',publicFormLimiter,webNewsletterRoutes);
+app.post('/api/web/contact',publicFormLimiter);
+app.use('/api/web/contact',webContactRoutes);
 app.use('/api/web/pricing', webPricingRoutes);
 app.use('/api/web/hosts', webHostsRoutes);
 app.use('/api/web/page-heroes', webPageHeroRoutes);
@@ -164,10 +172,10 @@ app.use((req, res) => {
 
 // Error Handler
 app.use((err, req, res, next) => {
-    console.error('Error:', err);
+    console.error('Error:', err.status && err.status < 500 ? err.message : err.name);
     res.status(err.status || 500).json({
         success: false,
-        message: err.message || 'Internal server error',
+        message: (err.status||500)<500 ? (err.message||'Invalid request.') : 'Internal server error',
         ...(process.env.NODE_ENV === 'development' && { stack: err.stack }),
     });
 });

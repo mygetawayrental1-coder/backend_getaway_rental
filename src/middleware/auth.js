@@ -33,6 +33,7 @@ const authenticate = async (req, res, next) => {
                         'Your account has been suspended. Please contact support to restore access.',
                 });
             }
+            if(err?.code==='AUTH_TEMPORARILY_UNAVAILABLE')return res.status(503).json({success:false,message:'Account access temporarily unavailable. Please retry.'});
             throw err;
         }
 
@@ -56,26 +57,16 @@ const authenticate = async (req, res, next) => {
 
 /** Optional auth — attaches user when a valid Clerk token is present. */
 const optionalAuth = async (req, res, next) => {
+    const authHeader=req.headers.authorization;
+    // Public forms remain open to signed-out guests. A supplied credential on
+    // a mutation must be validated, never silently downgraded to anonymous.
+    if(authHeader&&!['GET','HEAD','OPTIONS'].includes(req.method))return authenticate(req,res,next);
+    if(!authHeader||!authHeader.startsWith('Bearer '))return next();
     try {
-        const authHeader = req.headers.authorization;
-
-        if (!authHeader || !authHeader.startsWith('Bearer ')) {
-            return next();
-        }
-
-        const token = authHeader.split(' ')[1];
-        try {
-            const user = await getUserFromBearerTokenOptional(token);
-            if (user) attachUser(req, user);
-        } catch (err) {
-            // Suspended users stay unauthenticated for optional routes.
-            if (err?.code !== 'ACCOUNT_SUSPENDED') throw err;
-        }
-
-        next();
-    } catch (error) {
-        next();
-    }
+        const user=await getUserFromBearerTokenOptional(authHeader.split(' ')[1]);
+        if(user)attachUser(req,user);
+    }catch(error){/* Public read remains a public read; no privileged data is returned. */}
+    return next();
 };
 
 const requireAuth = authenticate;

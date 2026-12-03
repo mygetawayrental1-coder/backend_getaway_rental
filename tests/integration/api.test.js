@@ -178,6 +178,12 @@ describe('Protected routes — 401 without Bearer token', () => {
         ['GET',  '/owners'],
         ['GET',  '/notifications'],
         ['POST', '/subscriptions'],
+        ['GET','/payments/history'],['GET','/payments/checkout'],['GET','/payments/admin/events'],
+        ['GET','/bookings/owner/orders'],['GET','/bookings/admin/all'],['GET','/guest-requests/my'],
+        ['GET','/messages/conversations'],['GET','/support/tickets'],['GET','/payouts/history'],
+        ['GET','/properties/mine'],['GET','/dynamic-fields/admin'],['GET','/api/web/contact/messages'],
+        ['GET','/api/web/blog/admin/all'],['GET','/api/web/page-heroes/admin/all'],['GET','/api/web/locations/admin/all'],
+        ['GET','/site-settings'],['GET','/coupons'],['DELETE','/uploads/test-key'],['GET','/api/web/wishlist'],
     ];
 
     test.each(protectedRoutes)('%s %s returns 401', async (method, route) => {
@@ -212,4 +218,21 @@ describe('Rate limiting — /auth route', () => {
         // Should eventually hit 429 (rate limit) or 401 (not 200)
         expect([401, 429]).toContain(lastStatus);
     }, 15000); // allow 15s for 31 requests
+});
+
+const db=require('../../src/config/database');
+test('untrusted Origin rejected and trusted origin allowed on actual Express app',async()=>{
+ const denied=await request(app).get('/').set('Origin','https://not-authorized.example.test');expect(denied.status).toBe(403);expect(denied.headers['access-control-allow-origin']).toBeUndefined();
+ const allowed=await request(app).get('/').set('Origin','https://mygetawayrental.com');expect(allowed.status).toBe(200);expect(allowed.headers['access-control-allow-origin']).toBe('https://mygetawayrental.com');
+});
+test('unauthenticated plan queries cannot request inactive plans',async()=>{
+ const res=await request(app).get('/subscriptions/plans?status=Inactive');expect(res.status).toBe(200);expect(db.subscriptionPlan.findMany).toHaveBeenLastCalledWith(expect.objectContaining({where:{status:'Active'}}));
+});
+test('public review and form request limit cannot be evaded with an arbitrary bearer header',async()=>{
+ const responses=[];for(let i=0;i<41;i++){responses.push(await request(app).post('/api/web/properties/nonexistent/reviews').set('Authorization','Bearer invalid-test-token').send({}));}
+ expect(responses.at(-1).status).toBe(429);
+});
+
+test('invalid credential cannot silently downgrade a public mutation to anonymous',async()=>{
+ const res=await request(app).post('/bookings/create').set('Authorization','Bearer invalid-test-token').send({});expect(res.status).toBe(401);
 });

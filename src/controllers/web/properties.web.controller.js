@@ -1,4 +1,6 @@
 const prisma = require('../../config/database');
+const {configuredRanking,rankedPage}=require('../../services/rankedPropertySearch.service');
+const {publicReview}=require('../../services/publicProperty.service');
 const entitlement=require('../../services/propertyEntitlements.service');
 const { verifyCaptcha } = require('../captcha.controller');
 const {
@@ -212,73 +214,14 @@ exports.searchProperties = async (req, res) => {
         }
 
         const orderBy = buildOrder(sort);
-
-        const [rows, total] = await Promise.all([
-            prisma.property.findMany({
-                where:entitlement.publicWhere(where),
-                skip: pagination.skip,
-                take: pagination.take,
-                orderBy,
-                include: {
-                    owner: {
-                        select: {
-                            id: true,
-                            firstName: true,
-                            lastName: true,
-                            profilePic: true,
-                            about: true,
-                            createdAt: true,
-                        },
-                    },
-                },
-            }),
-            prisma.property.count({ where:entitlement.publicWhere(where) }),
-        ]);
-
-        let properties = await enrichWithReviewStats(rows);
-
-        if (!sort || sort === 'newest') {
-            const locKey = (catalogLoc?.slug || catalogLoc?.name || location_slug || location_name || '').trim().toLowerCase();
-            const catKey = (rental_type || '').trim().toLowerCase();
-
-            if (locKey) {
-                try {
-                    const row = await prisma.siteSettings.findUnique({ where: { key: 'destination_order' } });
-                    if (row) {
-                        const orderData = JSON.parse(row.value);
-                        const rankingIds = orderData[locKey] || orderData[locKey.replace(/\s+/g, '-')];
-                        if (Array.isArray(rankingIds) && rankingIds.length) {
-                            const rankMap = new Map(rankingIds.map((id, index) => [String(id), index]));
-                            properties = [...properties].sort((a, b) => {
-                                const rankA = rankMap.has(String(a.id)) ? rankMap.get(String(a.id)) : (rankMap.has(String(a.propertyId)) ? rankMap.get(String(a.propertyId)) : 999999);
-                                const rankB = rankMap.has(String(b.id)) ? rankMap.get(String(b.id)) : (rankMap.has(String(b.propertyId)) ? rankMap.get(String(b.propertyId)) : 999999);
-                                return rankA - rankB;
-                            });
-                        }
-                    }
-                } catch (err) {
-                    console.error('[web/properties] destination custom order error:', err);
-                }
-            } else if (catKey) {
-                try {
-                    const row = await prisma.siteSettings.findUnique({ where: { key: 'category_order' } });
-                    if (row) {
-                        const orderData = JSON.parse(row.value);
-                        const rankingIds = orderData[catKey] || orderData[catKey.replace(/\s+/g, '-')];
-                        if (Array.isArray(rankingIds) && rankingIds.length) {
-                            const rankMap = new Map(rankingIds.map((id, index) => [String(id), index]));
-                            properties = [...properties].sort((a, b) => {
-                                const rankA = rankMap.has(String(a.id)) ? rankMap.get(String(a.id)) : (rankMap.has(String(a.propertyId)) ? rankMap.get(String(a.propertyId)) : 999999);
-                                const rankB = rankMap.has(String(b.id)) ? rankMap.get(String(b.id)) : (rankMap.has(String(b.propertyId)) ? rankMap.get(String(b.propertyId)) : 999999);
-                                return rankA - rankB;
-                            });
-                        }
-                    }
-                } catch (err) {
-                    console.error('[web/properties] category custom order error:', err);
-                }
-            }
+        let ranking=[];
+        if(!sort||sort==='newest'){
+            const locKey=String(catalogLoc?.slug||catalogLoc?.name||location_slug||location_name||'').trim().toLowerCase();
+            const catKey=String(rental_type||'').trim().toLowerCase();
+            ranking=locKey?await configuredRanking(prisma,'destination_order',locKey):await configuredRanking(prisma,'category_order',catKey);
         }
+        const [rows,total]=await prisma.$transaction(tx=>rankedPage(tx,{where:entitlement.publicWhere(where),orderBy,include:{owner:{select:{id:true,firstName:true,lastName:true,profilePic:true,about:true,createdAt:true}}},pagination,ranking}),{isolationLevel:'RepeatableRead'});
+        const properties=await enrichWithReviewStats(rows);
 
         const totalPages = Math.ceil(total / pagination.limit) || 1;
 
@@ -518,7 +461,7 @@ exports.createReview = async (req, res) => {
         res.status(201).json({
             success: true,
             message: 'Thanks — your review was sent to the property owner.',
-            review,
+            review: publicReview(review),
         });
     } catch (error) {
         console.error('[web/properties] reviews post', error);

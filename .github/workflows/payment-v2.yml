@@ -39,3 +39,4 @@ jobs:
         run: npx prisma migrate diff --from-url "$DATABASE_URL" --to-schema-datamodel prisma/schema.prisma --script
       - run: find src -name '*.js' -print0 | xargs -0 -n1 node --check
       - run: npm test
+      - run: node scripts/check-image-decoder.cjs
