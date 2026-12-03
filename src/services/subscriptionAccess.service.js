@@ -248,11 +248,12 @@ async function getSubscriptionSummary(userId) {
     const maxProperties = subscription?.plan?.maxProperties ?? 0;
     const entitlements = planEntitlements(subscription?.plan);
     const entitlementMode=require('./propertyEntitlements.service').enabled();
-    const savedListingCount=entitlementMode?await prisma.property.count({where:{ownerId:userId}}):listingCount;
-    const hasBookingObligations=entitlementMode?!!(await prisma.booking.findFirst({where:{property:{ownerId:userId},status:{in:['CONFIRMED','ONGOING','COMPLETED','CANCELLED']}},select:{id:true}})):false;
+    const savedListingCount=await prisma.property.count({where:{ownerId:userId}});
+    const hasBookingObligations=!!(await prisma.booking.findFirst({where:{property:{ownerId:userId},status:{in:['CONFIRMED','ONGOING','COMPLETED','CANCELLED']}},select:{id:true}}));
+    const limitedOwnerAccess=!subscription&&(savedListingCount>0||await require('./ownerHistory.service').hasOwnerHistory(userId));
 
     return {
-        entitlementMode,savedListingCount,hasBookingObligations,
+        entitlementMode,savedListingCount,hasBookingObligations,limitedOwnerAccess,
         hasActiveSubscription: Boolean(subscription),
         subscription: subscription
             ? {
