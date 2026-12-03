@@ -289,7 +289,7 @@ const adminAssignSubscription = async (req, res) => {
         const { userId } = req.params;
         const { planId, isCustom, customName, customMaxProperties, reason, expectedSubscriptionId } = req.body;
         if(reason!==undefined&&(typeof reason!=='string'||!reason.trim()||reason.length>500))return res.status(400).json({success:false,message:'Enter a valid administrative reason.'});
-        if(isCustom===true)validatePlan({name:customName||'Custom manual plan',price:0,duration:'Custom',maxProperties:customMaxProperties??1});
+        if(isCustom===true)validatePlan({name:customName||'Custom manual plan',price:0,duration:'Custom',maxProperties:customMaxProperties??1},null,{manualCustom:true});
         if(isCustom!==undefined&&typeof isCustom!=='boolean')return res.status(400).json({success:false,message:'Invalid custom plan selection.'});
         const { locked } = require('../services/checkoutEngine.service');
         const sub = await locked(userId, async tx => {
