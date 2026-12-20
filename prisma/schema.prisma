@@ -397,7 +397,28 @@ model BookingPayment {
   refundedAt  DateTime?
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
+  refunds BookingRefund[]
+
 }
+
+// Owner-recorded off-platform refunds; no payment provider is called.
+model BookingRefund {
+  id String @id @default(cuid())
+  paymentId String
+  payment BookingPayment @relation(fields:[paymentId], references:[id], onDelete: Restrict)
+  ownerId String
+  amountMinor Int
+  method String
+  reference String?
+  reason String
+  refundedAt DateTime
+  requestId String
+  createdAt DateTime @default(now())
+
+  @@unique([ownerId, requestId])
+  @@index([paymentId])
+}
+
 
 // =============================================================
 // ██████╗ ███████╗██╗   ██╗██╗███████╗██╗    ██╗███████╗
@@ -1167,3 +1188,4 @@ model AdminActionAudit {
   @@index([targetId,createdAt])
   @@index([createdAt])
 }
+
