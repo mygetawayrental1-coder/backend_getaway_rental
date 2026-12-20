@@ -78,7 +78,7 @@ function calculateStayQuote({
     const cur = new Date(start);
     while (cur < end) {
         const day = cur.getUTCDay();
-        const isWeekend = day === 0 || day === 6;
+        const isWeekend = day === 5 || day === 6;
         const season = findSeasonForNight(cur, activeSeasons);
         let rate = baseNightly;
         let seasonName = null;
@@ -423,3 +423,4 @@ module.exports = {
     conflictMessage,
     propertyIdsBlockedForRange,
 };
+

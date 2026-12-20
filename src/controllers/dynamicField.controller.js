@@ -43,14 +43,12 @@ function validateFieldName(name) {
 /** Keep the section the admin chose — never silently remap (e.g. capacity → features/details). */
 function normalizeSection(section) {
     const raw = section != null ? String(section).trim().toLowerCase() : '';
-    if (!raw) return 'details';
+    if (!raw) return null;
     if (raw === 'pricing_standard') return 'pricing';
     if (raw === 'rules_standard') return 'rules';
     // Known sections always win (Capacity must stay capacity).
     if (SECTIONS.includes(raw)) return raw;
-    // Accept other slugs so future sections are not forced to "details".
-    if (/^[a-z][a-z0-9_]*$/.test(raw)) return raw;
-    return 'details';
+    return null;
 }
 
 /**
@@ -150,6 +148,7 @@ const createDynamicField = async (req, res) => {
             });
         }
         const activeSection = normalizeSection(section);
+        if (!activeSection) return res.status(400).json({success:false,message:"Choose a supported listing section."});
 
         // Format options if type is select
         let parsedOptions = null;
@@ -252,7 +251,11 @@ const updateDynamicField = async (req, res) => {
 
         if (required !== undefined) updateData.required = Boolean(required);
         if (placeholder !== undefined) updateData.placeholder = placeholder ? String(placeholder).trim() : null;
-        if (section !== undefined) updateData.section = normalizeSection(section);
+        if (section !== undefined) {
+            const selected=normalizeSection(section);
+            if (!selected) return res.status(400).json({success:false,message:"Choose a supported listing section."});
+            updateData.section=selected;
+        }
         if (isActive !== undefined) updateData.isActive = Boolean(isActive);
 
         const field = await prisma.dynamicField.update({
@@ -297,3 +300,4 @@ module.exports = {
     updateDynamicField,
     deleteDynamicField,
 };
+

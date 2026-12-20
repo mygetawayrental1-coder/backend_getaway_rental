@@ -36,8 +36,8 @@ const adminResolveCheckout = async (req,res) => {
 const adminCheckouts = async (req, res) => {
     try {
         const rows = await prisma.userSubscription.findMany({ where: { OR: [{ status: 'PENDING' }, { checkoutReviewReason: { not: null } }] },
-            take: 100, orderBy: { updatedAt: 'desc' }, include: { plan: true, coupon: true, payment: true } });
-        res.json({ success: true, data: rows.map(s => ({ ...engine.checkoutResponse(s), userId: s.userId, reason: s.checkoutReviewReason, attempts: s.checkoutAttempts, nextCheckAt: s.checkoutNextCheckAt })) });
+            take: 100, orderBy: { updatedAt: 'desc' }, include: { plan: true, coupon: true, payment: true, user:{select:{firstName:true,lastName:true,email:true}} } });
+        res.json({ success: true, data: rows.map(s => ({ ...engine.checkoutResponse(s), userId: s.userId, ownerName:[s.user?.firstName,s.user?.lastName].filter(Boolean).join(" ")||s.user?.email||null, ownerEmail:s.user?.email||null, reason: s.checkoutReviewReason, attempts: s.checkoutAttempts, nextCheckAt: s.checkoutNextCheckAt })) });
     } catch (err) { fail(res, err); }
 };
 
@@ -170,3 +170,4 @@ module.exports = {
   adminResolveCheckout,
   expectedSubscriptionAmount,
 };
+
