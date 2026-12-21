@@ -63,6 +63,7 @@ exports.searchProperties = async (req, res) => {
             location_name,
             location_id,
             location_slug,
+            county_geoid,
             check_in,
             check_out,
             guests,
@@ -86,6 +87,14 @@ exports.searchProperties = async (req, res) => {
         };
 
         const andConditions = [];
+        if (county_geoid !== undefined) {
+            if (typeof county_geoid !== 'string' || !/^\d{5}$/.test(county_geoid)) {
+                return res.status(400).json({ success: false, message: 'Invalid county.' });
+            }
+            const county = await prisma.usCounty.findFirst({where:{geoid:county_geoid,state:{isActive:true}},select:{geoid:true}});
+            if (!county) return res.status(404).json({success:false,message:'County not found.'});
+            andConditions.push({countyGeoid:county.geoid});
+        }
 
         // Prefer catalog Location (FK). Keep location_name string fallback for old URLs/pages.
         let catalogLoc = null;
@@ -522,3 +531,4 @@ exports.getPropertyBookings = async (req, res) => {
         res.status(500).json({ success: false, message: 'Failed to fetch bookings.' });
     }
 };
+
