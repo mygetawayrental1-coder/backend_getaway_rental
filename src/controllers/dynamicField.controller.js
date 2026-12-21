@@ -1,4 +1,5 @@
 const prisma = require('../config/database');
+const {RESERVED,HIDEABLE,optionsOf}=require('../services/listingFields.service');
 
 const FIELD_TYPES = ['text', 'number', 'boolean', 'select', 'textarea'];
 /** Must match Admin Dynamic Fields sections + website / Flutter listing form. */
@@ -81,7 +82,7 @@ const getListingFormConfig = async (req, res) => {
         const fields = all.filter(
             (f) => f.isActive !== false && f.name !== HIDDEN_STD_META_NAME,
         );
-        const hiddenStandards = parseHiddenStandardIds(all);
+        const hiddenStandards = [...new Set([...parseHiddenStandardIds(all).filter(id=>HIDEABLE.has(id)),...all.filter(f=>!f.isActive&&HIDEABLE.has(f.name)).map(f=>f.name)])];
         res.json({
             success: true,
             data: {
@@ -127,6 +128,8 @@ const createDynamicField = async (req, res) => {
         }
 
         const machineName = String(name).trim();
+        if (RESERVED.has(machineName) && machineName !== HIDDEN_STD_META_NAME) return res.status(400).json({success:false,message:'This field is reserved for the listing form.'});
+        if (!String(label).trim()) return res.status(400).json({success:false,message:'Enter a field label.'});
         if (!validateFieldName(machineName)) {
             return res.status(400).json({
                 success: false,
@@ -150,29 +153,13 @@ const createDynamicField = async (req, res) => {
         const activeSection = normalizeSection(section);
         if (!activeSection) return res.status(400).json({success:false,message:"Choose a supported listing section."});
 
-        // Format options if type is select
         let parsedOptions = null;
-        if (type === 'select') {
-            if (options) {
-                if (typeof options === 'string') {
-                    // Try parsing as JSON or convert comma-separated string to array
-                    try {
-                        const parsed = JSON.parse(options);
-                        parsedOptions = Array.isArray(parsed) ? JSON.stringify(parsed) : JSON.stringify([options]);
-                    } catch {
-                        const parts = options.split(',').map((opt) => opt.trim()).filter(Boolean);
-                        parsedOptions = JSON.stringify(parts);
-                    }
-                } else if (Array.isArray(options)) {
-                    parsedOptions = JSON.stringify(options);
-                }
-            } else {
-                return res.status(400).json({
-                    success: false,
-                    message: 'Options are required for a select field type.',
-                });
-            }
-        }
+        if (machineName===HIDDEN_STD_META_NAME) {
+            if(type!=='select'||isActive!==false||required) return res.status(400).json({success:false,message:'Invalid standard field configuration.'});
+            const ids=typeof options==='string'?JSON.parse(options):options;
+            if(!Array.isArray(ids)||ids.some(x=>!HIDEABLE.has(x)))return res.status(400).json({success:false,message:'Required system fields cannot be hidden.'});
+            parsedOptions=JSON.stringify(ids);
+        } else if(type==='select') parsedOptions=JSON.stringify(optionsOf(options));
 
         const field = await prisma.dynamicField.create({
             data: {
@@ -189,6 +176,7 @@ const createDynamicField = async (req, res) => {
 
         res.status(201).json({ success: true, data: field });
     } catch (error) {
+        if (error.status) return res.status(error.status).json({success:false,message:error.message});
         if (error.code === 'P2002') {
             return res.status(400).json({ success: false, message: 'A field with this name already exists.' });
         }
@@ -212,7 +200,7 @@ const updateDynamicField = async (req, res) => {
         }
 
         const updateData = {};
-        if (label !== undefined) updateData.label = String(label).trim();
+        if (label !== undefined) { if(!String(label).trim())return res.status(400).json({success:false,message:"Enter a field label."}); updateData.label = String(label).trim(); }
         
         if (type !== undefined) {
             if (!FIELD_TYPES.includes(type)) {
@@ -224,30 +212,13 @@ const updateDynamicField = async (req, res) => {
             updateData.type = type;
         }
 
-        // Format options if type is select or updating type/options
-        const finalType = type || existing.type;
-        if (finalType === 'select') {
-            if (options !== undefined) {
-                if (typeof options === 'string') {
-                    try {
-                        const parsed = JSON.parse(options);
-                        updateData.options = Array.isArray(parsed) ? JSON.stringify(parsed) : JSON.stringify([options]);
-                    } catch {
-                        const parts = options.split(',').map((opt) => opt.trim()).filter(Boolean);
-                        updateData.options = JSON.stringify(parts);
-                    }
-                } else if (Array.isArray(options)) {
-                    updateData.options = JSON.stringify(options);
-                }
-            } else if (!existing.options) {
-                return res.status(400).json({
-                    success: false,
-                    message: 'Options are required for a select field type.',
-                });
-            }
-        } else {
-            updateData.options = null; // Clear options for non-select fields
-        }
+        const finalType=type||existing.type;
+        if(existing.name===HIDDEN_STD_META_NAME){
+            const ids=typeof options==='string'?JSON.parse(options):options;
+            if(finalType!=='select'||isActive!==false||required||!Array.isArray(ids)||ids.some(x=>!HIDEABLE.has(x)))return res.status(400).json({success:false,message:'Required system fields cannot be hidden.'});
+            updateData.options=JSON.stringify(ids);
+        }else if(finalType==='select')updateData.options=JSON.stringify(optionsOf(options===undefined?existing.options:options));
+        else updateData.options=null;
 
         if (required !== undefined) updateData.required = Boolean(required);
         if (placeholder !== undefined) updateData.placeholder = placeholder ? String(placeholder).trim() : null;
@@ -265,6 +236,7 @@ const updateDynamicField = async (req, res) => {
 
         res.json({ success: true, data: field });
     } catch (error) {
+        if(error.status)return res.status(error.status).json({success:false,message:error.message});
         console.error('Update dynamic field error:', error);
         res.status(500).json({ success: false, message: 'Failed to update dynamic field.' });
     }
@@ -283,9 +255,10 @@ const deleteDynamicField = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Dynamic field not found.' });
         }
 
-        await prisma.dynamicField.delete({ where: { id } });
+        if(existing.name===HIDDEN_STD_META_NAME)return res.status(400).json({success:false,message:"Restore fields using the form editor."});
+        await prisma.dynamicField.update({where:{id},data:{isActive:false}});
 
-        res.json({ success: true, message: 'Dynamic field definition deleted.' });
+        res.json({ success: true, message: 'Dynamic field archived; recorded listing values preserved.' });
     } catch (error) {
         console.error('Delete dynamic field error:', error);
         res.status(500).json({ success: false, message: 'Failed to delete dynamic field.' });

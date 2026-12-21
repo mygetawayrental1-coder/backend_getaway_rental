@@ -345,6 +345,7 @@ const createProperty = async (req, res) => {
             maxNights,
             customFields,
             locationId,
+            countyGeoid,
             personalWebsiteUrl,
             virtualTourUrl,
             socialMediaUrls,
@@ -497,9 +498,14 @@ const createProperty = async (req, res) => {
                 message: 'URL slug must contain letters or numbers.',
             });
         }
+        let resolvedCounty;
+        try { resolvedCounty = await require("../services/countyCatalog.service").validatePropertyCounty(prisma,resolvedLocationId,countyGeoid); } catch(e) { return res.status(e.status||500).json({success:false,message:e.status?e.message:"Could not validate county."}); }
         const slug = await ensureUniquePropertySlug(prisma, requestedSlug);
 
         const write=async (tx) => {
+                const definitions=await tx.dynamicField.findMany({where:{isActive:true}});
+                const validatedCustom=require('../services/listingFields.service').validateValues(definitions,customFields,null);
+
                 if(entitlement.enabled()&&req.user.role!=='ADMIN'){
                     const access=await assertCanCreateListing(ownerId,tx);
                     if(!access.allowed)throw Object.assign(new Error(access.message),{status:access.status});
@@ -515,6 +521,7 @@ const createProperty = async (req, res) => {
                         latitude: latText || null,
                         longitude: lngText || null,
                         locationId: resolvedLocationId,
+                        countyGeoid: resolvedCounty,
                         guests: parseInt(guests) || 0,
                         bedrooms: parseInt(bedrooms) || 0,
                         bathrooms: parseInt(bathrooms) || 0,
@@ -543,7 +550,7 @@ const createProperty = async (req, res) => {
                         checkOutTime: checkOutTime || null,
                         minNights: minNights != null ? parseInt(minNights, 10) || 1 : 1,
                         maxNights: maxNights != null ? parseInt(maxNights, 10) || null : null,
-                        customFields: stringifyJsonField(customFields),
+                        customFields: JSON.stringify(validatedCustom),
                         personalWebsiteUrl: links.personalWebsiteUrl ?? null,
                         virtualTourUrl: links.virtualTourUrl ?? null,
                         socialMediaUrls: links.socialMediaUrls ?? null,
@@ -744,6 +751,7 @@ const getPropertyById = async (req, res) => {
             success: true,
             data: {
                 ...propertyData,
+                countyGeoid: visible.countyGeoid,
                 bookedDates: bookedDates.map(b => ({
                     checkin: b.checkin,
                     checkout: b.checkout,
@@ -887,7 +895,7 @@ const updateProperty = async (req, res) => {
         ];
         const intFields = ['guests', 'bedrooms', 'bathrooms', 'kitchens', 'minRate', 'nightlyRate', 'weekendRate', 'weeklyRate', 'monthlyRate', 'areaM2', 'discountPercent', 'minNights', 'maxNights'];
         const boolFields = ['isFeatured', 'isNew', 'cityClassified'];
-        const jsonFields = ['additionalCharges', 'amenities', 'icalUrls', 'suitability', 'customFields'];
+        const jsonFields = ['additionalCharges', 'amenities', 'icalUrls', 'suitability'];
         const dateFields = ['ratePeriodStart', 'ratePeriodEnd'];
 
         const links = parseListingLinksFromBody(updateData);
@@ -989,6 +997,18 @@ const updateProperty = async (req, res) => {
             }
         }
 
+        if(updateData.customFields!==undefined){
+            try{
+                const definitions=await prisma.dynamicField.findMany({where:{isActive:true}});
+                data.customFields=JSON.stringify(require('../services/listingFields.service').validateValues(definitions,updateData.customFields,property.customFields));
+            }catch(e){return res.status(e.status||500).json({success:false,message:e.status?e.message:'Could not validate listing fields.'});}
+        }
+        // Legacy clients may omit county; preserve a saved county unless its city changes.
+        if (updateData.countyGeoid !== undefined || (data.locationId !== undefined && data.locationId !== property.locationId)) {
+            const targetCity = data.locationId !== undefined ? data.locationId : property.locationId;
+            try { data.countyGeoid = await require('../services/countyCatalog.service').validatePropertyCounty(prisma,targetCity,updateData.countyGeoid); }
+            catch(e){ return res.status(e.status||500).json({success:false,message:e.status?e.message:'Could not validate county.'}); }
+        }
         // Handle image updates
         let existingImages = [];
         if (updateData.images !== undefined) {
@@ -1346,4 +1366,5 @@ module.exports = {
     clearAvailability,
     toggleFeatured,
 };
+
 
