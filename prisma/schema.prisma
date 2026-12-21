@@ -101,6 +101,8 @@ model Property {
   /// Catalog destination (Admin Locations). Preferred over free-text matching.
   locationId Int?
   catalogLocation Location? @relation(fields: [locationId], references: [id], onDelete: SetNull)
+  countyGeoid String?
+  county UsCounty? @relation(fields: [countyGeoid], references: [geoid], onDelete: Restrict)
 
   // Capacity
   guests    Int @default(1)
@@ -193,6 +195,7 @@ model Property {
   @@index([rentalType])
   @@index([location])
   @@index([locationId])
+  @@index([countyGeoid])
   @@index([isFeatured])
   @@index([sortOrder])
   @@index([slug])
@@ -397,7 +400,28 @@ model BookingPayment {
   refundedAt  DateTime?
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
+  refunds BookingRefund[]
+
 }
+
+// Owner-recorded off-platform refunds; no payment provider is called.
+model BookingRefund {
+  id String @id @default(cuid())
+  paymentId String
+  payment BookingPayment @relation(fields:[paymentId], references:[id], onDelete: Restrict)
+  ownerId String
+  amountMinor Int
+  method String
+  reference String?
+  reason String
+  refundedAt DateTime
+  requestId String
+  createdAt DateTime @default(now())
+
+  @@unique([ownerId, requestId])
+  @@index([paymentId])
+}
+
 
 // =============================================================
 // ██████╗ ███████╗██╗   ██╗██╗███████╗██╗    ██╗███████╗
@@ -898,6 +922,8 @@ model Location {
   updatedAt   DateTime     @updatedAt
 
   properties Property[]
+  usCounties UsCounty[]
+  countyLinks CountyCity[]
 
   @@index([parentSlug])
   @@index([parentId])
@@ -1166,4 +1192,25 @@ model AdminActionAudit {
   createdAt DateTime @default(now())
   @@index([targetId,createdAt])
   @@index([createdAt])
+}
+
+
+// U.S. Census county-equivalents. Cities can span multiple counties.
+model UsCounty {
+  geoid String @id
+  name String
+  stateId Int
+  state Location @relation(fields: [stateId], references: [id], onDelete: Restrict)
+  cities CountyCity[]
+  properties Property[]
+  @@index([stateId])
+}
+
+model CountyCity {
+  countyGeoid String
+  cityId Int
+  county UsCounty @relation(fields: [countyGeoid], references: [geoid], onDelete: Restrict)
+  city Location @relation(fields: [cityId], references: [id], onDelete: Cascade)
+  @@id([countyGeoid, cityId])
+  @@index([cityId])
 }

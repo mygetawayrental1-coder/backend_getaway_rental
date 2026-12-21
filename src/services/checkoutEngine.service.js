@@ -124,7 +124,7 @@ function checkoutResponse(sub) {
     sandboxResetAvailable: sandboxResetEligible(sub),
     quoteInvalidated:invalidatedQuote(sub),
     canResume: sub.status === 'PENDING' && !invalidatedQuote(sub) && reviewRecoverable(sub) && (sub.checkoutAmountMinor != null || !!sub.payment),
-    canCancel: sub.status === 'PENDING' && unpaid(sub.payment) && reviewRecoverable(sub) && (!!sub.payment || (!sub.checkoutStartedAt && sub.checkoutAmountMinor != null)),
+    canCancel: (!sub.checkoutReviewReason || trackedUncaptured(sub) || sandboxResetEligible(sub)) && sub.status === 'PENDING' && unpaid(sub.payment) && reviewRecoverable(sub) && (!!sub.payment || (!sub.checkoutStartedAt && sub.checkoutAmountMinor != null)),
     canAdminClose: sub.status === 'PENDING' && unpaid(sub.payment) && !sub.checkoutCaptureStartedAt && sub.checkoutAmountMinor == null && sub.checkoutReviewReason === 'PAYPAL_ORDER_NOT_FOUND' && !!sub.payment,
     canCancelWithoutOrder: sub.status === 'PENDING' && !sub.checkoutStartedAt && !sub.payment && sub.checkoutAmountMinor != null && !sub.checkoutReviewReason };
 }
@@ -255,7 +255,7 @@ async function cancelCheckout(userId, id, expiration = false) {
       if (e.providerStatus === 404 && sandboxResetEligible(sub)) return closeUnpaid(sub,'SANDBOX_LEGACY_TEST_RESET',{note:'Explicitly allowlisted test checkout reset after Sandbox order lookup returned 404. Historical capture status not established; original payment record retained.'});
       if (e.providerStatus === 404) {
         await flagReview(sub.id,'PAYPAL_ORDER_NOT_FOUND');
-        throw Object.assign(error(409,'This older order needs a payment-history check by support before it can be closed.'),{providerCode:'PAYPAL_ORDER_NOT_FOUND'});
+        throw Object.assign(error(409,'PayPal could not find this older payment. We need to confirm whether you were charged before closing it. Please contact support with your checkout reference.'),{providerCode:'PAYPAL_ORDER_NOT_FOUND'});
       }
       throw e;
     }
@@ -476,3 +476,4 @@ async function expireCheckout(id, userId) {
   catch(e) { if (e.status !== 409 && e.status !== 503) console.warn('[checkout-expiry]',e.code||e.name); }
 }
 module.exports = { locked, startCheckout, checkoutResponse, currentCheckout, cancelCheckout, ensureOrder, createOrder, finalize, flagReview, expireCheckout, expireUnstarted:expireCheckout, resolveLegacyCheckout,reconcileRefund };
+

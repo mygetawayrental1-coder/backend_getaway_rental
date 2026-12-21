@@ -351,6 +351,10 @@ exports.updateLocation = async (req, res) => {
             }
         }
 
+        if ((data.parentId !== undefined && data.parentId !== existing.parentId) || (data.type && data.type !== existing.type)) {
+            const linked = await prisma.usCounty.count({where:{stateId:existing.id}}) || await prisma.countyCity.count({where:{cityId:existing.id}}) || await prisma.property.count({where:{locationId:existing.id,countyGeoid:{not:null}}});
+            if(linked)return res.status(409).json({success:false,message:'This location is linked to counties or listings. Correct those associations before moving it.'});
+        }
         const location = await prisma.location.update({
             where: { slug },
             data,
@@ -398,4 +402,44 @@ exports.deleteLocation = async (req, res) => {
         console.error('[web/locations] delete', error);
         res.status(500).json({ success: false, message: 'Failed to delete location.' });
     }
+};
+
+
+// County catalog is fetched by state, not included in the expensive destination count loop.
+exports.listCounties = async (req,res) => {
+    const stateId=Number(req.query.stateId);
+    if(!Number.isSafeInteger(stateId)||stateId<=0)return res.status(400).json({success:false,message:'Select a state.'});
+    try {
+        const counties=await prisma.usCounty.findMany({where:{stateId,state:{isActive:true}},orderBy:{name:'asc'},include:{cities:{select:{cityId:true}}}});
+        return res.json({success:true,counties:counties.map(c=>({geoid:c.geoid,name:c.name,stateId:c.stateId,cityIds:c.cities.map(x=>x.cityId)}))});
+    } catch(e){console.error('[counties]',e);return res.status(500).json({success:false,message:'Could not load counties.'});}
+};
+exports.setCountyCities = async(req,res)=>{
+    const geoid=String(req.params.geoid);
+    const ids=req.body.cityIds;
+    if(!/^\d{5}$/.test(geoid)||!Array.isArray(ids)||ids.length>1000||ids.some(id=>!Number.isSafeInteger(id)||id<=0))return res.status(400).json({success:false,message:'Invalid city selection.'});
+    try{
+        await prisma.$transaction(async tx=>{
+            const county=await tx.usCounty.findUnique({where:{geoid}});
+            if(!county)throw Object.assign(new Error('County not found.'),{status:404});
+            const cityIds=[...new Set(ids)];
+            const cities=await tx.location.findMany({where:{id:{in:cityIds},type:'CITY',parentId:county.stateId}});
+            if(cities.length!==cityIds.length)throw Object.assign(new Error('All selected cities must belong to this state.'),{status:400});
+            const assigned=await tx.property.findMany({where:{countyGeoid:geoid,locationId:{not:null}},select:{locationId:true},distinct:['locationId']});
+            if(assigned.some(p=>!cityIds.includes(p.locationId)))throw Object.assign(new Error('A listing uses this county and city. Keep its association until the listing is corrected.'),{status:409});
+            await tx.countyCity.deleteMany({where:{countyGeoid:geoid}});
+            if(cityIds.length)await tx.countyCity.createMany({data:cityIds.map(cityId=>({countyGeoid:geoid,cityId}))});
+        },{isolationLevel:'Serializable'});
+        return res.json({success:true});
+    }catch(e){return res.status(e.status||500).json({success:false,message:e.status?e.message:'Could not update county cities.'});}
+};
+exports.getCountyProperties=async(req,res)=>{
+    try{
+        const county=await prisma.usCounty.findUnique({where:{geoid:req.params.geoid},include:{state:true}});
+        if(!county||!county.state.isActive)return res.status(404).json({success:false,message:'County not found.'});
+        const pagination=getPagination(req.query.page,req.query.limit);
+        const where=entitlement.publicWhere({countyGeoid:county.geoid});
+        const [rows,total]=await prisma.$transaction(tx=>rankedPage(tx,{where,orderBy:buildOrder(req.query.sort),include:{owner:{select:{id:true,firstName:true,lastName:true,profilePic:true,about:true,createdAt:true}},catalogLocation:true},pagination,ranking:[]}),{isolationLevel:'RepeatableRead'});
+        return res.json({success:true,county:{geoid:county.geoid,name:county.name,state:county.state.name},properties:formatPropertiesResponse(await entitlement.publicRows(rows)),total,page:pagination.page,totalPages:Math.ceil(total/pagination.limit)||1});
+    }catch(e){console.error('[county properties]',e);return res.status(500).json({success:false,message:'Could not load county properties.'});}
 };
