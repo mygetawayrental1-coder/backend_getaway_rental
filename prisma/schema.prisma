@@ -1214,3 +1214,28 @@ model CountyCity {
   @@id([countyGeoid, cityId])
   @@index([cityId])
 }
+
+// DB-backed email outbox: guest-submit emails (owner lead + guest
+// confirmation) are persisted here and retried with backoff until sent,
+// so a Brevo failure never silently loses a lead. dedupeKey is the
+// idempotency key (one row per logical email).
+model EmailOutbox {
+  id String @id @default(cuid())
+  dedupeKey String @unique
+  to String
+  bcc String?
+  subject String
+  html String?
+  text String?
+  status String @default("PENDING") // PENDING | SENDING | SENT | FAILED
+  attempts Int @default(0)
+  maxAttempts Int @default(8)
+  nextAttemptAt DateTime @default(now())
+  lastError String?
+  providerMessageId String?
+  sentAt DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  @@index([status, nextAttemptAt])
+  @@index([createdAt])
+}

@@ -3,6 +3,7 @@ const entitlement=require('../services/propertyEntitlements.service');
 const {isConversationGuest,existingConversationWhere,bookingLinkAllowed,senderEmailFor}=require('../services/messageAccess.service');
 const { getPagination, formatPaginatedResponse, stringifyJsonField, parseJsonField } = require('../utils/helpers');
 const { createTypedNotification, NOTIFICATION_TYPES } = require('../services/notification.service');
+const { sendGuestMessageNotification } = require('../services/email.service');
 
 async function resolveProperty(propertyId) {
     return prisma.property.findFirst({
@@ -186,6 +187,24 @@ const getOrCreateConversation = async (req, res) => {
             );
         } catch (notifyErr) {
             console.error('New conversation message notification error:', notifyErr);
+        }
+
+        // Owner email for the guest message, queued with retry (outbox).
+        try {
+            const owner = await prisma.user.findUnique({
+                where: { id: property.ownerId },
+                select: { email: true },
+            });
+            if (owner?.email) {
+                await sendGuestMessageNotification(owner.email, {
+                    propertyName: property.propertyName,
+                    senderName: senderDisplayName,
+                    senderEmail: guestEmailNorm,
+                    message: String(message).trim(),
+                }, { dedupeKey: `message:${createdMessage.id}:owner` });
+            }
+        } catch (emailErr) {
+            console.error('Guest message owner email queue failed:', emailErr.message);
         }
 
         res.status(isNewConversation ? 201 : 200).json({
@@ -422,6 +441,26 @@ const sendMessage = async (req, res) => {
             );
         } catch (notifyErr) {
             console.error('Send message notification error:', notifyErr);
+        }
+
+        // Guest -> owner replies also email the owner (queued with retry).
+        if (!isOwner && receiverId === conversation.ownerId) {
+            try {
+                const owner = await prisma.user.findUnique({
+                    where: { id: conversation.ownerId },
+                    select: { email: true },
+                });
+                if (owner?.email) {
+                    await sendGuestMessageNotification(owner.email, {
+                        propertyName: conversation.property?.propertyName,
+                        senderName: senderLabel,
+                        senderEmail: conversation.guestEmail,
+                        message: String(content).trim(),
+                    }, { dedupeKey: `message:${message.id}:owner` });
+                }
+            } catch (emailErr) {
+                console.error('Guest reply owner email queue failed:', emailErr.message);
+            }
         }
 
         res.status(201).json({

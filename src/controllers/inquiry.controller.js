@@ -93,7 +93,7 @@ const createInquiry = async (req, res) => {
                 checkout,
                 guests,
                 message,
-            });
+            }, { dedupeKey: `inquiry:${inquiry.id}:owner` });
         } catch (emailError) {
             console.error('Failed to send inquiry notification:', emailError);
         }
@@ -106,7 +106,7 @@ const createInquiry = async (req, res) => {
                 checkin,
                 checkout,
                 guests,
-            });
+            }, { dedupeKey: `inquiry:${inquiry.id}:guest` });
         } catch (emailError) {
             console.error('Failed to send guest confirmation email:', emailError);
         }
