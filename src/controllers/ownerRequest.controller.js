@@ -1,5 +1,6 @@
 const prisma = require('../config/database');
 const { verifyCaptcha } = require('./captcha.controller');
+const { isValidEmail } = require('../utils/emailValidation');
 const {
     sendCustomPricingOwnerConfirmation,
     sendCustomPricingAdminNotification
@@ -87,6 +88,9 @@ const createGuestCustomPricingRequest = async (req, res) => {
 
         if (!guestName || !guestEmail) {
             return res.status(400).json({ success: false, message: 'Name and email are required.' });
+        }
+        if (!isValidEmail(guestEmail)) {
+            return res.status(400).json({ success: false, message: 'Please enter a valid email address.' });
         }
 
         if (!requestedPrice || !numProperties || !phone || !selectedPlanName) {

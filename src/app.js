@@ -9,7 +9,7 @@ const {
     bookingLimiter,
     uploadLimiter,
     guestRequestLimiter,
-    paymentLimiter,publicReadLimiter,publicFormLimiter,captchaLimiter,
+    paymentLimiter,publicReadLimiter,publicFormLimiter,captchaLimiter,guestEmailLimiter,
 } = require('./middleware/rateLimit');
 
 // Import routes
@@ -121,7 +121,7 @@ app.use('/auth', authLimiter, authRoutes);
 app.post('/properties/create-property',uploadLimiter);
 app.put('/properties/:id',uploadLimiter);
 app.use('/properties', propertyRoutes);
-app.post('/inquiries/create',publicFormLimiter);
+app.post('/inquiries/create',publicFormLimiter,guestEmailLimiter);
 app.use('/inquiries', inquiryRoutes);
 app.use('/users', userRoutes);
 app.use('/user', userRoutes); // Alias for mobile app compatibility
@@ -131,16 +131,18 @@ app.use('/payments', paymentLimiter, paymentRoutes);
 app.use('/uploads', uploadLimiter, uploadRoutes);
 app.use('/dashboard', dashboardRoutes);
 app.use('/captcha',captchaLimiter, captchaRoutes);
+app.post('/guest-requests',guestEmailLimiter);
 app.use('/guest-requests', guestRequestLimiter, guestRequestRoutes);
+app.post('/bookings/create',guestEmailLimiter);
 app.use('/bookings', bookingLimiter, bookingRoutes);
 app.use('/notifications', notificationRoutes);
 app.use('/payouts', payoutRoutes);
-app.post('/messages/conversations',publicFormLimiter);
+app.post('/messages/conversations',publicFormLimiter,guestEmailLimiter);
 app.use('/messages', messageRoutes);
 app.use('/support', supportRoutes);
 app.use('/coupons', couponRoutes);
 app.use('/reviews', reviewRoutes);
-app.post('/owner-requests/custom-pricing/guest',publicFormLimiter);
+app.post('/owner-requests/custom-pricing/guest',publicFormLimiter,guestEmailLimiter);
 app.use('/owner-requests', ownerRequestRoutes);
 app.use('/ical', icalRoutes);
 app.use('/dynamic-fields', dynamicFieldRoutes);
@@ -148,13 +150,13 @@ app.use('/booking-charges', bookingChargeRoutes);
 app.use('/checkout-fields', checkoutFieldRoutes);
 
 // Web app (Next.js) — after mobile/admin routes
-app.post('/api/web/properties/:id/reviews',publicFormLimiter);
+app.post('/api/web/properties/:id/reviews',publicFormLimiter,guestEmailLimiter);
 app.use('/api/web/properties',webPropertiesRoutes);
 app.use('/api/web/blog', webBlogRoutes);
 app.use('/api/web/locations', webLocationsRoutes);
 app.use('/api/web/wishlist', webWishlistRoutes);
-app.use('/api/web/newsletter',publicFormLimiter,webNewsletterRoutes);
-app.post('/api/web/contact',publicFormLimiter);
+app.use('/api/web/newsletter',publicFormLimiter,guestEmailLimiter,webNewsletterRoutes);
+app.post('/api/web/contact',publicFormLimiter,guestEmailLimiter);
 app.use('/api/web/contact',webContactRoutes);
 app.use('/api/web/pricing', webPricingRoutes);
 app.use('/api/web/hosts', webHostsRoutes);

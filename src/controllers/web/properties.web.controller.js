@@ -3,6 +3,7 @@ const {configuredRanking,rankedPage}=require('../../services/rankedPropertySearc
 const {publicReview}=require('../../services/publicProperty.service');
 const entitlement=require('../../services/propertyEntitlements.service');
 const { verifyCaptcha } = require('../captcha.controller');
+const { isValidEmail } = require('../../utils/emailValidation');
 const {
     formatPropertyResponse,
     formatPropertiesResponse,
@@ -410,6 +411,9 @@ exports.createReview = async (req, res) => {
             captchaCode,
         } = req.body;
 
+        if (authorEmail && !isValidEmail(authorEmail)) {
+            return res.status(400).json({ success: false, message: 'Please enter a valid email address.' });
+        }
         if (!(await verifyCaptcha(captchaId, captchaCode))) {
             return res.status(400).json({ success: false, message: 'Invalid or expired security code.' });
         }

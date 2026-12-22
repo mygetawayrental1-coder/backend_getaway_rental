@@ -1,5 +1,6 @@
 const prisma = require('../../config/database');
 const { verifyCaptcha } = require('../captcha.controller');
+const { isValidEmail } = require('../../utils/emailValidation');
 
 exports.subscribe = async (req, res) => {
     try {
@@ -12,7 +13,7 @@ exports.subscribe = async (req, res) => {
         const normalized = String(email || '')
             .trim()
             .toLowerCase();
-        if (!normalized || !normalized.includes('@')) {
+        if (!isValidEmail(normalized)) {
             return res.status(400).json({ success: false, message: 'Valid email is required.' });
         }
 
