@@ -375,6 +375,8 @@ model Booking {
   updatedAt DateTime @updatedAt
 
   payments BookingPayment[]
+  review Review?
+  reviewInvite ReviewInvite?
 
   @@index([propertyId])
   @@index([checkin, checkout])
@@ -392,7 +394,7 @@ model BookingPayment {
   amount        Float
   currency      String  @default("USD")
   status        String  @default("PENDING") // PENDING | PAID | REFUNDED | FAILED
-  paymentMethod String? // "paypal" | "card" | "razorpay"
+  paymentMethod String? // "paypal" | "card" | offline method recorded by owner
   transactionId String? // external payment gateway reference
   gatewayData   String? // JSON: raw gateway response
 
@@ -435,6 +437,8 @@ model BookingRefund {
 
 model Review {
   id         String   @id @default(cuid())
+  bookingId  String?  @unique // verified-stay review: one per booking
+  booking    Booking? @relation(fields: [bookingId], references: [id], onDelete: SetNull)
   propertyId String
   property   Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
 
@@ -646,7 +650,7 @@ model Payout {
   currency String @default("USD")
 
   status    String  @default("PENDING") // PENDING | PROCESSING | PAID | FAILED
-  method    String? // "paypal" | "bank_transfer" | "razorpay"
+  method    String? // "paypal" | "bank_transfer"
   reference String? // external payout reference ID
   period    String? // "2025-01" — for monthly grouping on earnings dashboard
 
@@ -1213,4 +1217,19 @@ model CountyCity {
   city Location @relation(fields: [cityId], references: [id], onDelete: Cascade)
   @@id([countyGeoid, cityId])
   @@index([cityId])
+}
+
+// One-time verified-review invite emailed when a confirmed booking's
+// period completes. Only the token hash is stored.
+model ReviewInvite {
+  id        String    @id @default(cuid())
+  bookingId String    @unique
+  booking   Booking   @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  tokenHash String    @unique
+  expiresAt DateTime
+  sentAt    DateTime?
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([expiresAt])
 }

@@ -1,8 +1,6 @@
 const prisma = require('../../config/database');
 const {configuredRanking,rankedPage}=require('../../services/rankedPropertySearch.service');
-const {publicReview}=require('../../services/publicProperty.service');
 const entitlement=require('../../services/propertyEntitlements.service');
-const { verifyCaptcha } = require('../captcha.controller');
 const {
     formatPropertyResponse,
     formatPropertiesResponse,
@@ -10,10 +8,6 @@ const {
     propertyWhereForCatalogLocation,
     getPagination,
 } = require('../../utils/helpers');
-const {
-    createTypedNotification,
-    NOTIFICATION_TYPES,
-} = require('../../services/notification.service');
 
 async function enrichWithReviewStats(properties) {
     const ids = properties.map((p) => p.id);
@@ -390,91 +384,6 @@ exports.getReviews = async (req, res) => {
     } catch (error) {
         console.error('[web/properties] reviews get', error);
         res.status(500).json({ success: false, message: 'Failed to fetch reviews.' });
-    }
-};
-
-/** POST /api/web/properties/:id/reviews */
-exports.createReview = async (req, res) => {
-    try {
-        const { id } = req.params;
-        const {
-            authorName,
-            authorEmail,
-            sleepRating,
-            locationRating,
-            serviceRating,
-            clearnessRating,
-            roomsRating,
-            text,
-            captchaId,
-            captchaCode,
-        } = req.body;
-
-        if (!(await verifyCaptcha(captchaId, captchaCode))) {
-            return res.status(400).json({ success: false, message: 'Invalid or expired security code.' });
-        }
-
-        const property = await prisma.property.findFirst({
-            where: entitlement.publicWhere({OR:[{id},{propertyId:id}]}),
-            select: { id: true, propertyName: true, ownerId: true },
-        });
-        if (!property) {
-            return res.status(404).json({ success: false, message: 'Property not found.' });
-        }
-
-        const nums = [sleepRating, locationRating, serviceRating, clearnessRating, roomsRating].map((n) =>
-            parseInt(n, 10),
-        );
-        if (nums.some((n) => Number.isNaN(n) || n < 1 || n > 5)) {
-            return res.status(400).json({ success: false, message: 'Each rating must be between 1 and 5.' });
-        }
-
-        const overallRating = nums.reduce((a, b) => a + b, 0) / nums.length;
-
-        const review = await prisma.review.create({
-            data: {
-                propertyId: property.id,
-                authorId: req.user?.id ?? null,
-                authorName: String(authorName || '').trim() || 'Guest',
-                authorEmail: String(authorEmail || '').trim(),
-                sleepRating: nums[0],
-                locationRating: nums[1],
-                serviceRating: nums[2],
-                clearnessRating: nums[3],
-                roomsRating: nums[4],
-                overallRating,
-                text: String(text || '').trim(),
-                isApproved: false,
-            },
-        });
-
-        // Notify property owner only — owner decides whether to publish on the listing page.
-        try {
-            await createTypedNotification({
-                userId: property.ownerId,
-                type: NOTIFICATION_TYPES.REVIEW_NEW,
-                data: {
-                    reviewId: review.id,
-                    propertyId: property.id,
-                    propertyName: property.propertyName,
-                },
-                vars: {
-                    propertyName: property.propertyName,
-                    guestName: review.authorName,
-                },
-            });
-        } catch (notifyErr) {
-            console.error('Owner new-review notification error:', notifyErr.message);
-        }
-
-        res.status(201).json({
-            success: true,
-            message: 'Thanks — your review was sent to the property owner.',
-            review: publicReview(review),
-        });
-    } catch (error) {
-        console.error('[web/properties] reviews post', error);
-        res.status(500).json({ success: false, message: 'Failed to create review.' });
     }
 };
 

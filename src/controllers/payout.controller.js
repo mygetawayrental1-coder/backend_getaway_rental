@@ -15,10 +15,22 @@ const getEarningsSummary = async (req, res) => {
         
         const bookings=await prisma.booking.findMany({where:{property:{ownerId},OR:[{status:{in:acceptedStatuses}},{status:'CANCELLED',payments:{some:{status:{in:['PAID','REFUNDED']}}}}]},select:{status:true,totalAmount:true,payments:{include:{refunds:true}}}});
         let totalExpected=0,totalCollected=0,totalRefunded=0,pendingCollection=0;
+        // Real monthly earnings from the payment notebook: payments by paidAt,
+        // minus refunds by refundedAt, in minor units.
+        const now=new Date();
+        const monthStart=(offset)=>new Date(Date.UTC(now.getUTCFullYear(),now.getUTCMonth()+offset,1));
+        const thisStart=monthStart(0),nextStart=monthStart(1),lastStart=monthStart(-1);
+        let thisMonthMinor=0,lastMonthMinor=0;
+        const addMonthly=(date,minor)=>{const t=new Date(date).getTime();if(t>=thisStart&&t<nextStart)thisMonthMinor+=minor;else if(t>=lastStart&&t<thisStart)lastMonthMinor+=minor;};
         for(const booking of bookings){
             const t=totals(booking.payments);
             totalCollected+=t.paid;totalRefunded+=t.refunded;
             if(acceptedStatuses.includes(booking.status)){const expected=Math.round(booking.totalAmount*100);totalExpected+=expected;pendingCollection+=Math.max(0,expected-t.net);}
+            for(const payment of booking.payments){
+                if(payment.status==='PAID'||payment.status==='REFUNDED')addMonthly(payment.paidAt||payment.createdAt,Math.round(payment.amount*100));
+                for(const refund of payment.refunds||[])addMonthly(refund.refundedAt,-refund.amountMinor);
+                if(payment.status==='REFUNDED'&&!(payment.refunds||[]).length)addMonthly(payment.refundedAt||payment.paidAt||payment.createdAt,-Math.round(payment.amount*100));
+            }
         }
         totalExpected/=100;totalCollected/=100;totalRefunded/=100;pendingCollection/=100;
         res.json({
@@ -28,8 +40,8 @@ const getEarningsSummary = async (req, res) => {
                 paidOut: totalCollected-totalRefunded,
                 totalCollected,totalRefunded,           
                 pendingPayouts: pendingCollection, 
-                thisMonthEarnings: 0, 
-                lastMonthEarnings: 0,
+                thisMonthEarnings: thisMonthMinor/100,
+                lastMonthEarnings: lastMonthMinor/100,
                 availableForPayout: 0
             }
         });
@@ -175,26 +187,11 @@ const logRefund=async(req,res)=>{
  }catch(e){res.status(e.status||500).json({success:false,message:e.status?e.message:'Could not record refund. Try again with the same request.'});}
 };
 
-const getAllPayouts = async (req, res) => {
-    res.json({ success: true, data: [], meta: { total: 0 } });
-};
-
-const processPayout = async (req, res) => {
-    res.json({ success: false, message: 'Not applicable' });
-};
-
-const requestPayout = async (req, res) => {
-    res.status(400).json({ success: false, message: 'Please use the new offline payments ledger to mark bookings as paid.' });
-};
-
 module.exports = {
     getEarningsSummary,
     getPayoutHistory,
     logPayment,
     logRefund,
     deletePayment,
-    requestPayout,
-    getAllPayouts,
-    processPayout
 };
 

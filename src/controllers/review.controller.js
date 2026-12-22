@@ -1,4 +1,5 @@
 const prisma = require('../config/database');
+const { hashToken } = require('../services/reviewInvite.service');
 const { getPagination, formatPaginatedResponse } = require('../utils/helpers');
 const { verifyCaptcha } = require('./captcha.controller');
 const {
@@ -207,7 +208,111 @@ const getMyPropertyReviews = async (req, res) => {
     }
 };
 
+async function findValidInvite(token) {
+    if (!token || typeof token !== 'string') return null;
+    const invite = await prisma.reviewInvite.findUnique({
+        where: { tokenHash: hashToken(token) },
+        include: { booking: { include: { property: { select: { id: true, propertyName: true, ownerId: true } } } } },
+    });
+    if (!invite || invite.usedAt || invite.expiresAt.getTime() < Date.now()) return null;
+    return invite;
+}
+
+/**
+ * POST /reviews/verified/validate — check a one-time review link.
+ * Body: { token }. No login: the emailed token is the proof of stay.
+ */
+const validateReviewInvite = async (req, res) => {
+    try {
+        const invite = await findValidInvite(req.body?.token);
+        if (!invite) {
+            return res.status(410).json({ success: false, message: 'This review link is invalid, expired, or already used.' });
+        }
+        res.json({
+            success: true,
+            data: {
+                propertyName: invite.booking.property.propertyName,
+                guestName: invite.booking.guestName,
+                checkout: invite.booking.checkout,
+            },
+        });
+    } catch (error) {
+        console.error('Validate review invite error:', error);
+        res.status(500).json({ success: false, message: 'Failed to validate review link.' });
+    }
+};
+
+/**
+ * POST /reviews/verified — submit the verified-stay review.
+ * Recorded hidden (isApproved=false); owner decides public visibility
+ * from the dashboard Reviews tab. One review per booking.
+ */
+const submitVerifiedReview = async (req, res) => {
+    try {
+        const { token, sleepRating, locationRating, serviceRating, clearnessRating, roomsRating, text } = req.body || {};
+        const invite = await findValidInvite(token);
+        if (!invite) {
+            return res.status(410).json({ success: false, message: 'This review link is invalid, expired, or already used.' });
+        }
+        const nums = [sleepRating, locationRating, serviceRating, clearnessRating, roomsRating].map((n) => parseInt(n, 10));
+        if (nums.some((n) => Number.isNaN(n) || n < 1 || n > 5)) {
+            return res.status(400).json({ success: false, message: 'Each rating must be between 1 and 5.' });
+        }
+        if (!text || !String(text).trim()) {
+            return res.status(400).json({ success: false, message: 'Review text is required.' });
+        }
+        const booking = invite.booking;
+        let review;
+        try {
+            review = await prisma.$transaction(async (tx) => {
+                const claimed = await tx.reviewInvite.updateMany({
+                    where: { id: invite.id, usedAt: null },
+                    data: { usedAt: new Date() },
+                });
+                if (claimed.count !== 1) throw Object.assign(new Error('already used'), { status: 410 });
+                return tx.review.create({
+                    data: {
+                        bookingId: booking.id,
+                        propertyId: booking.propertyId,
+                        authorName: booking.guestName,
+                        authorEmail: booking.guestEmail,
+                        sleepRating: nums[0],
+                        locationRating: nums[1],
+                        serviceRating: nums[2],
+                        clearnessRating: nums[3],
+                        roomsRating: nums[4],
+                        overallRating: nums.reduce((a, b) => a + b, 0) / nums.length,
+                        text: String(text).trim(),
+                        isApproved: false,
+                    },
+                });
+            });
+        } catch (err) {
+            if (err.status === 410 || err.code === 'P2002') {
+                return res.status(410).json({ success: false, message: 'A review has already been submitted for this booking.' });
+            }
+            throw err;
+        }
+        try {
+            await createTypedNotification({
+                userId: booking.property.ownerId,
+                type: NOTIFICATION_TYPES.REVIEW_NEW,
+                data: { reviewId: review.id, propertyId: booking.propertyId, propertyName: booking.property.propertyName },
+                vars: { propertyName: booking.property.propertyName, guestName: review.authorName },
+            });
+        } catch (notifyErr) {
+            console.error('Owner new-review notification error:', notifyErr.message);
+        }
+        res.status(201).json({ success: true, message: 'Thanks — your review was sent to the property owner.' });
+    } catch (error) {
+        console.error('Submit verified review error:', error);
+        res.status(500).json({ success: false, message: 'Failed to submit review.' });
+    }
+};
+
 module.exports = {
+    validateReviewInvite,
+    submitVerifiedReview,
     replyToReview,
     setReviewVisibility,
     deleteReview,
