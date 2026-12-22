@@ -307,6 +307,7 @@ exports.getBySlug = async (req, res) => {
                         text: true,
                         ownerReply: true,
                         ownerRepliedAt: true,
+                        isApproved: true,
                         createdAt: true,
                         updatedAt: true,
                     },

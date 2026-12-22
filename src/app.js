@@ -139,6 +139,7 @@ app.use('/messages', messageRoutes);
 app.use('/support', supportRoutes);
 app.use('/coupons', couponRoutes);
 app.post('/reviews/verified',publicFormLimiter);
+app.post('/reviews/by-token',publicFormLimiter);
 app.post('/reviews/verified/validate',publicFormLimiter);
 app.use('/reviews', reviewRoutes);
 app.post('/owner-requests/custom-pricing/guest',publicFormLimiter);

@@ -38,14 +38,16 @@ function assertPropertyOwner(review, userId) {
 }
 
 /**
- * POST /reviews/:id/reply — property owner only
+ * PATCH|POST /reviews/:id/reply — property owner only. Body: { reply }
  */
 const replyToReview = async (req, res) => {
     try {
         const { id } = req.params;
         const { reply, captchaId, captchaCode } = req.body;
 
-        if (!(await verifyCaptcha(captchaId, captchaCode))) {
+        // Website contract: PATCH /reviews/:id/reply { reply } with owner
+        // auth, no captcha. Verify captcha only when a client sends one.
+        if ((captchaId || captchaCode) && !(await verifyCaptcha(captchaId, captchaCode))) {
             return res.status(400).json({ success: false, message: 'Invalid or expired security code.' });
         }
 
@@ -243,18 +245,24 @@ const validateReviewInvite = async (req, res) => {
 };
 
 /**
- * POST /reviews/verified — submit the verified-stay review.
+ * POST /reviews/by-token (website contract) and POST /reviews/verified
+ * (alias) — submit the verified-stay review.
+ * Website payload: { token, rating, comment, authorName?,
+ *   sleepRating, locationRating, serviceRating, clearnessRating,
+ *   roomsRating }. Category ratings fall back to `rating`; `comment`
+ *   is accepted as alias of `text`.
  * Recorded hidden (isApproved=false); owner decides public visibility
  * from the dashboard Reviews tab. One review per booking.
  */
 const submitVerifiedReview = async (req, res) => {
     try {
-        const { token, sleepRating, locationRating, serviceRating, clearnessRating, roomsRating, text } = req.body || {};
+        const { token, rating, comment, authorName, sleepRating, locationRating, serviceRating, clearnessRating, roomsRating } = req.body || {};
+        const text = req.body?.text ?? comment;
         const invite = await findValidInvite(token);
         if (!invite) {
             return res.status(410).json({ success: false, message: 'This review link is invalid, expired, or already used.' });
         }
-        const nums = [sleepRating, locationRating, serviceRating, clearnessRating, roomsRating].map((n) => parseInt(n, 10));
+        const nums = [sleepRating, locationRating, serviceRating, clearnessRating, roomsRating].map((n) => parseInt(n ?? rating, 10));
         if (nums.some((n) => Number.isNaN(n) || n < 1 || n > 5)) {
             return res.status(400).json({ success: false, message: 'Each rating must be between 1 and 5.' });
         }
@@ -274,7 +282,7 @@ const submitVerifiedReview = async (req, res) => {
                     data: {
                         bookingId: booking.id,
                         propertyId: booking.propertyId,
-                        authorName: booking.guestName,
+                        authorName: (authorName && String(authorName).trim()) || booking.guestName,
                         authorEmail: booking.guestEmail,
                         sleepRating: nums[0],
                         locationRating: nums[1],
