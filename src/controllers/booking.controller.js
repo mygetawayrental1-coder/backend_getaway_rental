@@ -146,20 +146,6 @@ function isBookingGuest(booking, user) {
     return false;
 }
 
-async function notifyGuest(booking, property, type) {
-    if (!booking.guestClerkId) return;
-    await createTypedNotification({
-        userId: booking.guestClerkId,
-        type,
-        data: {
-            bookingId: booking.id,
-            propertyId: property.id,
-            propertyName: property.propertyName,
-        },
-        vars: { propertyName: property.propertyName },
-    });
-}
-
 async function notifyOwner(ownerId, booking, property, type) {
     await createTypedNotification({
         userId: ownerId,
@@ -681,7 +667,6 @@ const confirmBooking = async (req, res) => {
         updated = updated?.row;
 
         try {
-            await notifyGuest(updated, updated.property, NOTIFICATION_TYPES.BOOKING_CONFIRMED);
 
             const owner = await prisma.user.findUnique({ where: { id: updated.property.ownerId } });
             if (updated.guestEmail && owner) {
@@ -722,7 +707,6 @@ const markOngoing = async (req, res) => {
         const updated=await prisma.$transaction(async tx=>{const row=await tx.booking.update({where:{id:booking.id,status:'CONFIRMED'},data:{status:'ONGOING',checkedInAt:new Date()},include:{property:true,payments:true}});await audit.record(tx,req.user,'BOOKING_CHECKED_IN',row.id,{from:'CONFIRMED',to:'ONGOING'});return row;});
 
         try {
-            await notifyGuest(updated, updated.property, NOTIFICATION_TYPES.BOOKING_ONGOING);
         } catch (notifyErr) {
             console.error('Booking ongoing notification error:', notifyErr);
         }
@@ -757,7 +741,6 @@ const completeBooking = async (req, res) => {
         const updated=await prisma.$transaction(async tx=>{const row=await tx.booking.update({where:{id:booking.id,status:'ONGOING'},data:{status:'COMPLETED',completedAt:new Date()},include:{property:true,payments:true}});await audit.record(tx,req.user,'BOOKING_COMPLETED',row.id,{from:'ONGOING',to:'COMPLETED'});return row;});
 
         try {
-            await notifyGuest(updated, updated.property, NOTIFICATION_TYPES.BOOKING_COMPLETED);
         } catch (notifyErr) {
             console.error('Booking completed notification error:', notifyErr);
         }
@@ -829,7 +812,6 @@ const cancelBooking = async (req, res) => {
                 );
             }
             if ((cancelledBy === 'owner' || cancelledBy === 'admin') && updated.guestClerkId) {
-                await notifyGuest(updated, updated.property, NOTIFICATION_TYPES.BOOKING_CANCELLED);
             }
         } catch (notifyErr) {
             console.error('Booking cancelled notification error:', notifyErr);

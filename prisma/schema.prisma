@@ -58,7 +58,6 @@ model User {
   payments         Payment[]
   recurringAgreements RecurringAgreement[]
   ownerRequests    OwnerRequest[]
-  wishlists        Wishlist[]
   notifications    Notification[]
   supportTickets   SupportTicket[]
   payouts          Payout[]
@@ -184,7 +183,6 @@ model Property {
   bookings     Booking[]
   icalEvents   IcalEvent[]
   reviews      Review[]
-  wishlists    Wishlist[]
   availability PropertyAvailability[]
   conversations Conversation[]
   seasonalPrices SeasonalPrice[]
@@ -929,19 +927,6 @@ model Location {
   @@index([parentId])
   @@index([type])
   @@index([isActive])
-}
-
-// Saved/favourite properties (website wishlist & mobile favourites)
-model Wishlist {
-  id         String   @id @default(cuid())
-  userId     String
-  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  propertyId String
-  property   Property @relation(fields: [propertyId], references: [id], onDelete: Cascade)
-  createdAt  DateTime @default(now())
-
-  @@unique([userId, propertyId])
-  @@index([userId])
 }
 
 // Website newsletter subscribers

@@ -143,6 +143,16 @@ async function createNotification({ userId, type, title, body, data }) {
         throw new Error('userId, type, title, and body are required to create a notification.');
     }
 
+    // Guests (END_USER) have no dashboard and must not receive notifications.
+    // Owner and admin notifications are unaffected.
+    const recipient = await prisma.user.findUnique({
+        where: { id: userId },
+        select: { role: true },
+    });
+    if (!recipient || !['OWNER', 'ADMIN'].includes(recipient.role)) {
+        return null;
+    }
+
     return prisma.notification.create({
         data: {
             userId,
