@@ -32,6 +32,11 @@ const provider = require('../../src/services/paypalOrders.service');
 
 suite('checkout engine with PostgreSQL and simulated PayPal', () => {
   let users = [], plans = [], coupons = [], orders;
+  // Legacy checkout tests explicitly run with prepaid billing disabled;
+  // the enabled lifecycle describe below turns it on per-test.
+  let suiteFlag;
+  beforeAll(()=>{suiteFlag=process.env.V21_PREPAID_BILLING_ENABLED;process.env.V21_PREPAID_BILLING_ENABLED='false';});
+  afterAll(()=>{if(suiteFlag===undefined)delete process.env.V21_PREPAID_BILLING_ENABLED;else process.env.V21_PREPAID_BILLING_ENABLED=suiteFlag;});
   beforeEach(() => {
     users = []; plans = []; coupons = []; orders = new Map();
     provider.call.mockReset();
@@ -100,11 +105,9 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
     await expect(engine.startCheckout(u.id,{planId:p.id,expectedAmountMinor:9999})).rejects.toMatchObject({status:409});
     expect(await prisma.userSubscription.count({where:{userId:u.id}})).toBe(0);
   });
-  test('free plan activates without contacting PayPal', async () => {
+  test('$0 catalog plan cannot be checked out', async () => {
     const u=await user(), p=await plan(0);
-    const sub=await engine.startCheckout(u.id,{planId:p.id,expectedAmountMinor:0});
-    expect(sub.status).toBe('ACTIVE');
-    expect((await prisma.user.findUnique({where:{id:u.id}})).role).toBe('OWNER');
+    await expect(engine.startCheckout(u.id,{planId:p.id,expectedAmountMinor:0})).rejects.toMatchObject({status:404});
     expect(provider.create).not.toHaveBeenCalled();
   });
   test('coupon capacity reserved under concurrency and released on safe cancellation', async () => {
@@ -516,6 +519,16 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
       const renewed=await pay(u,low,{billingAction:'RENEW'});
       expect(renewed.billingIntent).toBe('RENEW');
       expect(renewed.status).toBe('ACTIVE');
+    });
+    test('same-plan prepaid renewal extends from current end, not payment date',async()=>{
+      const u=await user(),p=await plan(100);
+      const current=await pay(u,p);
+      const renewed=await pay(u,p,{billingAction:'RENEW',sourceSubscriptionId:current.id,expectedAmountMinor:10000});
+      expect(renewed.billingIntent).toBe('RENEW');
+      expect(renewed.startDate).toEqual(current.endDate);
+      expect(renewed.endDate).toEqual(billing.periodEnd(current.endDate,'MONTH'));
+      expect((await prisma.userSubscription.findUnique({where:{id:current.id}}))).toMatchObject({status:'CANCELLED',billingEndedReason:'RENEWED'});
+      expect(await prisma.userSubscription.count({where:{userId:u.id,status:'ACTIVE'}})).toBe(1);
     });
     test('historical purchased benefits stay active until explicit replacement or cancellation',async()=>{
       const u=await user(),low=await plan(100),high=await plan(200);

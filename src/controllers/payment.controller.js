@@ -43,19 +43,49 @@ const adminCheckouts = async (req, res) => {
 
 const getPaymentHistory = async (req, res) => {
   try {
-    const { page, limit, status, type } = req.query;
+    const { page, limit, status, type, search, from, to, planId } = req.query;
     const pagination = getPagination(page, limit, { maxLimit: 500 });
-
     const where = {};
-    if (req.user.role !== 'ADMIN') {
-      where.userId = req.user.id;
-    }
+    if (req.user.role !== 'ADMIN') where.userId = req.user.id;
     if (status) {
-      where.status =
-        status === 'pending' ? 'created' : String(status).toLowerCase();
+      const normalized = String(status).trim().toLowerCase();
+      const map = { pending: 'created', created: 'created', paid: 'paid', completed: 'paid', failed: 'failed', payment_failed: 'failed', 'payment-failed': 'failed', refunded: 'refunded', reversed: 'reversed' };
+      if (!map[normalized]) return res.status(400).json({ success: false, message: 'Invalid payment status filter.' });
+      where.status = map[normalized];
     }
     if (type) where.type = type;
     else if (req.user.role === 'ADMIN') where.type = 'subscription';
+    const dateFilter = {};
+    if (from !== undefined && from !== '') {
+      const d = new Date(from);
+      if (!Number.isFinite(d.getTime())) return res.status(400).json({ success: false, message: 'Invalid from date.' });
+      dateFilter.gte = d;
+    }
+    if (to !== undefined && to !== '') {
+      const d = new Date(to);
+      if (!Number.isFinite(d.getTime())) return res.status(400).json({ success: false, message: 'Invalid to date.' });
+      // A bare date means the whole day.
+      if (/^\d{4}-\d{2}-\d{2}$/.test(String(to))) d.setUTCDate(d.getUTCDate() + 1), dateFilter.lt = d;
+      else dateFilter.lte = d;
+    }
+    if (Object.keys(dateFilter).length) where.createdAt = dateFilter;
+    const and = [];
+    if (planId) and.push({ subscription: { is: { planId: String(planId) } } });
+    if (search && String(search).trim()) {
+      const q = String(search).trim();
+      and.push({ OR: [
+        { id: { contains: q, mode: 'insensitive' } },
+        { paypalOrderId: { contains: q, mode: 'insensitive' } },
+        { paypalPaymentId: { contains: q, mode: 'insensitive' } },
+        { user: { is: { OR: [
+          { email: { contains: q, mode: 'insensitive' } },
+          { firstName: { contains: q, mode: 'insensitive' } },
+          { lastName: { contains: q, mode: 'insensitive' } },
+        ] } } },
+        { subscription: { is: { plan: { is: { name: { contains: q, mode: 'insensitive' } } } } } },
+      ] });
+    }
+    if (and.length) where.AND = and;
 
     const [payments, total] = await Promise.all([
       prisma.payment.findMany({
@@ -64,38 +94,35 @@ const getPaymentHistory = async (req, res) => {
         take: pagination.take,
         orderBy: { createdAt: 'desc' },
         include: {
-          user: {
-            select: {
-              id: true,
-              email: true,
-              firstName: true,
-              lastName: true,
-            },
-          },
-          subscription: {
-            include: { plan: true },
-          },
+          user: { select: { id: true, email: true, firstName: true, lastName: true } },
+          subscription: { include: { plan: true } },
         },
       }),
       prisma.payment.count({ where }),
     ]);
+    const rows = payments.map(pay => ({
+      ...pay,
+      amountMinor: Math.round(pay.amount * 100),
+      planId: pay.subscription?.planId || null,
+      planName: pay.subscription?.checkoutPlanSnapshot?.name || pay.subscription?.plan?.name || null,
+      plan: pay.subscription?.plan || null,
+      userName: [pay.user?.firstName, pay.user?.lastName].filter(Boolean).join(' ') || pay.user?.email || null,
+      userEmail: pay.user?.email || null,
+      paymentFailed: pay.status === 'failed',
+      payment_failed: pay.status === 'failed',
+      subscriptionStatus: pay.subscription?.status || null,
+      subscriptionStartDate: pay.subscription?.startDate || null,
+      subscriptionEndDate: pay.subscription?.billingModel ? pay.subscription.endDate : null,
+    }));
 
     res.json({
       success: true,
       paypalMode: getPayPalMode(),
-      ...formatPaginatedResponse(
-        payments,
-        total,
-        pagination.page,
-        pagination.limit,
-      ),
+      ...formatPaginatedResponse(rows, total, pagination.page, pagination.limit),
     });
   } catch (error) {
     console.error('Get payment history error:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Failed to fetch payment history.',
-    });
+    res.status(500).json({ success: false, message: 'Failed to fetch payment history.' });
   }
 };
 

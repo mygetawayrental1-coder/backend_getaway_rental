@@ -38,9 +38,9 @@ describe('V2.1 billing period foundation',()=>{
   test('legacy accounts cannot be converted or credited without a policy',()=>{
     expect(previewChange({status:'ACTIVE'},plan)).toMatchObject({kind:'LEGACY_REVIEW',available:false});
   });
-  test('renewal and cross-period transition remain unavailable until implemented',()=>{
+  test('same-plan prepaid renewal is available; cross-period transition remains unavailable',()=>{
     const start=date('2026-04-01'),sub={status:'ACTIVE',planId:'gold',...newTerms(plan,10000,start)};
-    expect(previewChange(sub,plan,start)).toMatchObject({kind:'RENEWAL',available:false});
+    expect(previewChange(sub,plan,start)).toMatchObject({kind:'RENEWAL',available:true,action:'RENEW'});
     expect(previewChange(sub,{...plan,id:'yearly',duration:'Yearly'},start)).toMatchObject({kind:'INTERVAL_CHANGE',available:false});
     expect(()=>previewChange(sub,{...plan,status:'Inactive'},start)).toThrow();
   });

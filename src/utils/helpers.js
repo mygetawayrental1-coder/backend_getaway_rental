@@ -20,6 +20,7 @@ const formatPropertyResponse = (property) => {
     if (!property) return null;
     return {
         ...property,
+        displayPrice: property.displayPrice > 0 ? property.displayPrice : (property.minRate > 0 ? property.minRate : (property.nightlyRate || 0)),
         additionalCharges: parseJsonField(property.additionalCharges),
         amenities: parseJsonField(property.amenities),
         suitability: parseJsonField(property.suitability),

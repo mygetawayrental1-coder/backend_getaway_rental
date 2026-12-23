@@ -11,9 +11,12 @@ function validatePlan(body,existing=null,{manualCustom=false}={}){
  if(!body||typeof body!=='object'||Array.isArray(body))throw error(400,'Plan data is required.');
  if(!existing||own(body,'name'))if(typeof body.name!=='string'||!body.name.trim()||body.name.trim().length>150)throw error(400,'Enter a valid plan name.');
  if(!existing||own(body,'price'))number(body.price,'Price',0,21474836.47);
+ // Catalog plans must cost something; $0 is only for internal manual-custom grants.
+ // An unchanged legacy $0 price may be kept while editing other fields (grandfathered, hidden from public pricing).
+ if(!manualCustom){const nextPrice=own(body,'price')?Number(body.price):existing?.price;const unchangedLegacyPrice=!!existing&&own(body,'price')&&Number(body.price)===existing.price;if(nextPrice!=null&&nextPrice<=0&&!unchangedLegacyPrice)throw error(400,'Catalog plan price must be greater than 0.');if(!existing&&!(Number(body.price)>0))throw error(400,'Catalog plan price must be greater than 0.');}
  const price=own(body,'price')?Number(body.price):existing?.price;
  const special=own(body,'specialPrice')?body.specialPrice:existing?.specialPrice;
- if(special!=null&&special!==''){const n=number(special,'Special price',0,21474836.47);if(n>0&&n>=price)throw error(400,'Special price must be below the standard price.');}
+ if(special!=null&&special!==''){const n=number(special,'Special price',0,21474836.47);if(!manualCustom&&n<=0)throw error(400,'Special price must be greater than 0, or left blank.');if(n>0&&n>=price)throw error(400,'Special price must be below the standard price.');}
  const duration=own(body,'duration')?body.duration:existing?.duration;
  const unchangedLegacy=!!existing&&duration===existing.duration;
  const legacyAnnual=duration==='Annual'||duration==='Annually';

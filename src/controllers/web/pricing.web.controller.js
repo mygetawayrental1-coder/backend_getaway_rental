@@ -5,7 +5,7 @@ const { serializePlanForApi } = require('../../utils/listingLinks');
 exports.getPricingPlans = async (req, res) => {
     try {
         const plans = await prisma.subscriptionPlan.findMany({
-            where: { status: 'Active' },
+            where: { status: 'Active', duration: { not: 'Custom' }, price: { gt: 0 } },
             orderBy: { price: 'asc' },
         });
 

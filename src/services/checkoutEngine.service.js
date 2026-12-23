@@ -51,9 +51,16 @@ async function startCheckout(userId, { planId, couponId, couponCode, code, expec
     await require('./recurringBilling.service').assertNoBlockingAgreement(tx,userId);
     // Expire dated benefits before deciding whether a new purchase is allowed.
     if (billing.enabled()) await require('./subscriptionLifecycle.service').expireInTransaction(tx,userId,now());
-    const existing = await tx.userSubscription.findFirst({ where: { userId, status: 'ACTIVE' }, include });
+    const existing = await tx.userSubscription.findFirst({ where: { userId, status: 'ACTIVE' }, include, orderBy:[{endDate:'desc'},{createdAt:'desc'}] });
     const replacing=billing.enabled() && billingAction==='REPLACE';
-    if (existing && (!replacing || existing.id!==sourceSubscriptionId)) throw error(409, 'You already have an active subscription. Review a plan change first.');
+    const renewing=billing.enabled() && billingAction==='RENEW';
+    if(renewing&&existing){
+      if(sourceSubscriptionId&&existing.id!==sourceSubscriptionId)throw error(409,'The original plan changed. Refresh pricing.');
+      if(existing.planId!==planId)throw error(409,'Renewal must use your current plan. Review a plan change instead.');
+      if(!['PREPAID','MANUAL'].includes(existing.billingModel))throw error(409,existing.billingModel==='RECURRING'?'Automatic renewal is already managed by your recurring agreement.':'Historical plans require an explicit migration before renewal.');
+      if(existing.billingNextPlanId)throw error(409,'Clear the scheduled plan change before renewing this plan.');
+    }
+    if (existing && !renewing && (!replacing || existing.id!==sourceSubscriptionId)) throw error(409, 'You already have an active subscription. Review a plan change first.');
     if(replacing && !existing)throw error(409,'The original plan changed. Refresh pricing.');
     const unresolved = await tx.userSubscription.findFirst({ where: { userId, checkoutReviewReason: { not: null } } });
     if (unresolved) throw error(409, REVIEW);
@@ -62,7 +69,7 @@ async function startCheckout(userId, { planId, couponId, couponCode, code, expec
     if (pending) {
       if (pending.checkoutReviewReason) throw error(409, REVIEW);
       if(invalidatedQuote(pending))throw invalidatedError();
-      if (pending.planId === planId && (replacing ? pending.billingReplacesId===sourceSubscriptionId : !pending.billingReplacesId) && (couponId ? pending.couponId === couponId : couponInput ?
+      if (pending.planId === planId && ((replacing||renewing) ? pending.billingReplacesId===(sourceSubscriptionId||existing?.id||pending.billingReplacesId) : !pending.billingReplacesId) && (couponId ? pending.couponId === couponId : couponInput ?
         pending.coupon?.code.toUpperCase() === couponInput.toUpperCase() : !pending.couponId)) {
         if(expectedAmountMinor!==undefined&&expectedAmountMinor!==pending.checkoutAmountMinor)throw Object.assign(error(409,'The saved checkout has a different confirmed price. Review the saved quote before continuing.'),{providerCode:'SAVED_QUOTE_CHANGED'});
         return pending;
@@ -72,6 +79,7 @@ async function startCheckout(userId, { planId, couponId, couponCode, code, expec
     // All unresolved financial records were checked before pending checkout reuse.
     const plan = await tx.subscriptionPlan.findUnique({ where: { id: planId } });
     if (!plan || plan.status !== 'Active') throw error(404, 'This plan is no longer available.');
+    if (plan.duration==='Custom' || !(plan.price>0)) throw error(404, 'This plan is no longer available.');
     let coupon = null;
     if (couponId || couponInput) {
       coupon = couponId ? await tx.coupon.findUnique({ where: { id: couponId } }) :
@@ -81,6 +89,13 @@ async function startCheckout(userId, { planId, couponId, couponCode, code, expec
         throw error(400, 'Coupon is not available for this plan.');
     }
     let change=null;
+    if(renewing&&existing){
+      if(coupon)throw error(400,'Coupons cannot be combined with a renewal extension.');
+      if(quoteId)change=billing.confirmQuote(existing,plan,quoteId,now());
+      else change=billing.executableQuote(existing,plan,now());
+      if(change.action!=='RENEW')throw error(409,'This plan change cannot be renewed.');
+      if(!Number.isInteger(expectedAmountMinor))throw error(400,'Confirm the payable amount.');
+    }
     if(replacing){
       if(coupon)throw error(400,'Coupons cannot be combined with plan-change credits.');
       if(existing.billingCancelAt || existing.billingNextPlanId)throw error(409,'Clear the scheduled change before replacing this plan.');
@@ -92,15 +107,17 @@ async function startCheckout(userId, { planId, couponId, couponCode, code, expec
     }
     const amount = change ? change.amountMinor : quoteMinor(plan, coupon);
     const dated=billing.enabled();
-    const terms=dated ? billing.newTerms(plan,change?change.priceMinor:amount,now()) : null;
+    const renewalStart=renewing&&existing?new Date(Math.max(now().getTime(),new Date(existing.endDate).getTime())):now();
+    const terms=dated ? billing.newTerms(plan,change?change.priceMinor:amount,renewalStart) : null;
     if (expectedAmountMinor !== undefined && (!Number.isInteger(expectedAmountMinor) || expectedAmountMinor !== amount))
       throw error(409, 'The price has changed. Refresh pricing and confirm the updated amount.');
     if (amount && !isPayPalConfigured()) throw error(503, 'Payment service temporarily unavailable.');
     // Reserve coupon capacity before accepting payment. Release only after safe cancellation.
     if (coupon) await tx.coupon.update({ where: { id: coupon.id }, data: { usedCount: { increment: 1 } } });
-    if(replacing) await tx.userSubscription.update({where:{id:existing.id},data:{billingQuote:require('@prisma/client').Prisma.DbNull,...(!amount?{status:'CANCELLED',billingEndedReason:'REPLACED'}:{})}});
+    if(replacing||renewing&&existing) await tx.userSubscription.update({where:{id:existing.id},data:{billingQuote:require('@prisma/client').Prisma.DbNull,...(!amount?{status:'CANCELLED',billingEndedReason:renewing?'RENEWED':'REPLACED',billingCancelAt:null,billingNextPlanId:null}:{})}});
     const sub = await tx.userSubscription.create({ data: {
       userId, planId, couponId: coupon?.id, status: amount ? 'PENDING' : 'ACTIVE',
+      ...(dated&&renewing&&existing?{startDate:terms.startDate}:{}),
       endDate: dated ? terms.endDate : new Date('9999-12-31T00:00:00.000Z'),
       ...(dated ? {billingIntent: replacing?'REPLACE':billingAction==='RENEW'?'RENEW':'PURCHASE',billingReplacesId:existing?.id||null,billingCreditMinor:change?.creditMinor||0,...(!amount?terms:{})} : {}),
       checkoutAmountMinor: amount, checkoutCurrency: 'USD', checkoutMode: getPayPalMode(),
@@ -329,11 +346,13 @@ async function activate(sub, payment, capture) {
         const c = await tx.coupon.findUnique({ where: { id: current.couponId } });
         if (c && (c.maxUses == null || c.usedCount < c.maxUses)) await tx.coupon.update({ where: { id: c.id }, data: { usedCount: { increment: 1 } } });
       }
-      const terms=current.billingIntent ? billing.newTerms({duration:current.checkoutPlanSnapshot?.duration}, current.checkoutAmountMinor+(current.billingCreditMinor||0),now()) : {};
-      if(validReplacement)await tx.userSubscription.update({where:{id:other.id},data:{status:'CANCELLED',billingEndedReason:'REPLACED'}});
+      const renewStart=current.billingIntent==='RENEW'&&previous?new Date(Math.max(now().getTime(),new Date(previous.endDate).getTime())):now();
+      const terms=current.billingIntent ? billing.newTerms({duration:current.checkoutPlanSnapshot?.duration}, current.checkoutAmountMinor+(current.billingCreditMinor||0),renewStart) : {};
+      if(validReplacement)await tx.userSubscription.update({where:{id:other.id},data:{status:'CANCELLED',billingEndedReason:current.billingIntent==='RENEW'?'RENEWED':'REPLACED',billingCancelAt:null,billingNextPlanId:null}});
       await tx.userSubscription.update({ where: { id: sub.id }, data: { ...terms,status: 'ACTIVE', checkoutCouponReserved: false, checkoutReviewReason: null, checkoutNextCheckAt: null } });
     }
     await tx.user.update({ where: { id: sub.userId }, data: { role: 'OWNER' } });
+    await require('./propertyEntitlements.service').reconcileListingLimit(tx,sub.userId).catch(()=>null);
     return tx.payment.update({ where: { id: payment.id }, data: { status: 'paid', paypalPaymentId: capture.id }, include: { subscription: { include: { plan: true } } } });
   });
 }
@@ -397,7 +416,20 @@ async function finalize(orderId, actorUserId, actorRole, {allowCapture=true}={})
     await closeUnpaid(sub, 'PAYPAL_ORDER_VOIDED', {voided:true});
     throw Object.assign(error(409, 'The previous order is voided. You can start a new checkout.'), { providerCode: 'PAYPAL_ORDER_VOIDED' });
   }
-  if (['REFUNDED','PARTIALLY_REFUNDED','DECLINED','FAILED'].includes(state.capture?.status)) {
+  if (['DECLINED','FAILED'].includes(state.capture?.status)) {
+    // Definite failure: no money captured, no activation. Close the unpaid
+    // checkout so the customer can retry; any current paid term (renewal)
+    // is untouched and keeps access until its paid end date.
+    await locked(sub.userId,async tx=>{
+      const fresh=await tx.userSubscription.findUnique({where:{id:sub.id},include});
+      if(!fresh||fresh.status!=='PENDING')return;
+      if(fresh.payment)await tx.payment.update({where:{id:fresh.payment.id},data:{status:'failed'}});
+      if(fresh.checkoutCouponReserved&&fresh.couponId)await tx.coupon.updateMany({where:{id:fresh.couponId,usedCount:{gt:0}},data:{usedCount:{decrement:1}}});
+      await tx.userSubscription.update({where:{id:sub.id},data:{status:'CANCELLED',billingEndedReason:'PAYMENT_FAILED',checkoutCouponReserved:false,checkoutReviewReason:null,checkoutNextCheckAt:null,checkoutResolvedAt:now(),checkoutResolution:'PAYMENT_FAILED',checkoutResolvedBy:sub.userId}});
+    });
+    throw Object.assign(error(402,'Your payment failed and no plan was activated. Please check your payment method and try again.'),{providerCode:'PAYMENT_FAILED'});
+  }
+  if (['REFUNDED','PARTIALLY_REFUNDED'].includes(state.capture?.status)) {
     await flagReview(sub.id, 'CAPTURE_' + state.capture.status);
     throw error(409, REVIEW);
   }

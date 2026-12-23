@@ -20,6 +20,7 @@ router.get('/my', authenticate, ownerRequestController.getMyRequests);
 router.get('/', authenticate, isAdmin, ownerRequestController.getAllRequests);
 
 // Admin only: Update request status
+router.patch('/custom-pricing/:id', authenticate, isAdmin, ownerRequestController.updateCustomPricingRequest);
 router.patch('/:id/status', authenticate, isAdmin, ownerRequestController.updateRequestStatus);
 router.delete('/:id', authenticate, isAdmin, ownerRequestController.deleteRequest);
 

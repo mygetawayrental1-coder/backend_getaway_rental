@@ -112,6 +112,8 @@ model Property {
   // Pricing (stored in smallest unit, e.g. cents, or just float)
   minRate           Int  @default(0)
   nightlyRate       Int  @default(0)
+  /// Display/sort price maintained by DB trigger: minRate when >0, else nightlyRate.
+  displayPrice      Int  @default(0)
   weekendRate       Int  @default(0)
   weeklyRate        Int  @default(0)
   monthlyRate       Int  @default(0)
@@ -147,7 +149,7 @@ model Property {
   maxNights           Int?
 
   // Status & flags
-  status     String  @default("Active") // Active | Inactive | Pending
+  status     String  @default("Active") // Active | Inactive | Pending | Draft | Deleted
   isFeatured Boolean @default(false)
   isNew      Boolean @default(true)
   sortOrder  Int     @default(0)
@@ -197,6 +199,7 @@ model Property {
   @@index([isFeatured])
   @@index([sortOrder])
   @@index([slug])
+  @@index([status, displayPrice])
 }
 
 /// Date-range rate overrides (peak / off-season). Base rate stays on Property.nightlyRate.
@@ -268,6 +271,15 @@ model GuestRequest {
   customFields String?
 
   status String @default("NEW") // NEW | VIEWED | CONTACTED | ACCEPTED | REJECTED | CLOSED
+
+  // Server-computed estimate snapshot shown to the guest (preserved on accept).
+  quotedNights Int?
+  quotedNightlyRate Float?
+  quotedSubtotal Float?
+  quotedServiceFee Float?
+  quotedDynamicFees Float?
+  quotedTotal Float?
+  estimateBreakdown Json?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -353,6 +365,12 @@ model Booking {
   nightlyRate Int
   weekendRate Int?
   totalAmount Float
+  // Estimate snapshot preserved from guest request / direct booking quote.
+  estimatedSubtotal Float?
+  estimatedServiceFee Float?
+  estimatedDynamicFees Float?
+  estimatedTotal Float?
+  estimateBreakdown Json?
 
   // Status (Owner Module lifecycle)
   status       String  @default("PENDING")  // PENDING | CONFIRMED | ONGOING | COMPLETED | CANCELLED
@@ -838,6 +856,9 @@ model OwnerRequest {
   adminReply     String?
 
   status String @default("PENDING") // PENDING | REVIEWED | APPROVED | REJECTED
+  adminNotes String? @db.Text
+  reviewedAt DateTime?
+  reviewedBy String?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

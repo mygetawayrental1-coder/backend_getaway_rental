@@ -12,7 +12,7 @@ router.get('/guest/my', authenticate, guestRequestController.getMyGuestRequests)
 // OWNER-only — guest booking requests for property hosts with a plan.
 router.get('/my', authenticate, requireExistingHost(), guestRequestController.getOwnerGuestRequests);
 router.get('/:id', authenticate, requireExistingHost(), guestRequestController.getGuestRequestById);
-router.patch('/:id/status', authenticate, requireExistingHost(), (req,res,next)=>req.user.role==='END_USER'&&req.body.status!=='REJECTED'?res.status(403).json({success:false,message:'Renew hosting before accepting a new stay.'}):next(), guestRequestController.updateGuestRequestStatus);
-router.delete('/:id', authenticate, requireRole(ROLES.OWNER), guestRequestController.deleteGuestRequest);
+router.patch('/:id/status', authenticate, requireExistingHost(), (req,res,next)=>req.user.role==='END_USER'&&!['REJECTED','CLOSED'].includes(req.body.status)?res.status(403).json({success:false,message:'Renew hosting before accepting a new stay. You can still reject or archive this lead.'}):next(), guestRequestController.updateGuestRequestStatus);
+router.delete('/:id', authenticate, requireExistingHost(), guestRequestController.deleteGuestRequest);
 
 module.exports = router;

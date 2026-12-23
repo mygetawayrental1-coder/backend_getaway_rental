@@ -112,6 +112,9 @@ function formatBookingRow(booking, { includeOwnerNotes = false } = {}) {
     const latestPayment = paymentList.length > 0 ? paymentList[paymentList.length - 1] : null;
     return {
         ...rest,
+        estimateBreakdown: rest.estimateBreakdown ?? null,
+        estimateTotal: rest.estimatedTotal ?? rest.totalAmount,
+        estimatedTotal: rest.estimatedTotal ?? rest.totalAmount,
         property: property
             ? {
                   id: property.id,
@@ -131,6 +134,23 @@ function formatBookingRow(booking, { includeOwnerNotes = false } = {}) {
     };
 }
 
+async function estimateFor(property, quote) {
+    const [charges, definitions] = await Promise.all([
+        prisma.bookingCharge.findMany({ where: { isActive: true } }),
+        prisma.dynamicField.findMany({ where: { isActive: true, section: 'pricing' } }),
+    ]);
+    const fees = require('../services/guestQuote.service').estimateFees(quote.subtotal, charges, property.customFields, definitions);
+    return {
+        nights: quote.nights,
+        nightlyBreakdown: quote.nightlyBreakdown,
+        subtotal: quote.subtotal,
+        serviceFee: fees.serviceFee,
+        dynamicFees: fees.dynamicFees,
+        total: fees.total,
+        currency: 'USD',
+        note: 'This is a temporary estimate and can change after discussions with the owner.',
+    };
+}
 function isPropertyOwner(booking, user) {
     return booking.property.ownerId === user.id;
 }
@@ -199,6 +219,7 @@ const checkAvailability = async (req, res) => {
             weekendRate,
             seasons: property.seasonalPrices || [],
         });
+        const estimate = await estimateFor(property, quote);
 
         res.json({
             success: true,
@@ -218,7 +239,12 @@ const checkAvailability = async (req, res) => {
                 nights: quote.nights,
                 nightlyRate,
                 weekendRate,
-                totalAmount: quote.subtotal,
+                totalAmount: estimate.total,
+                subtotal: quote.subtotal,
+                serviceFee: estimate.serviceFee,
+                dynamicFees: estimate.dynamicFees,
+                estimate,
+                estimateBreakdown: estimate,
                 nightlyBreakdown: quote.nightlyBreakdown,
             },
         });
@@ -289,7 +315,8 @@ const createBooking = async (req, res) => {
             seasons: property.seasonalPrices || [],
         });
         const nights = quote.nights;
-        const totalAmount = quote.subtotal;
+        const estimate = await estimateFor(property, quote);
+        const totalAmount = estimate.total;
 
         const guestParty=party({guests});
         capacity(guestParty.guests,property.guests);
@@ -328,6 +355,11 @@ const createBooking = async (req, res) => {
                         nightlyRate,
                         weekendRate,
                         totalAmount,
+                        estimatedSubtotal: estimate.subtotal,
+                        estimatedServiceFee: estimate.serviceFee,
+                        estimatedDynamicFees: estimate.dynamicFees,
+                        estimatedTotal: estimate.total,
+                        estimateBreakdown: estimate,
                         notes: notes || null,
                         status: 'PENDING',
                     },
@@ -428,7 +460,7 @@ const getOwnerBookings = async (req, res) => {
             property: { ownerId: req.user.id },
         };
         if (status) where.status = String(status).toUpperCase();
-        if((entitlement.enabled()||req.user.role==='END_USER')&&req.user.role!=='ADMIN'){
+        if(req.user.role!=='ADMIN'){
             const ent=await entitlement.getEntitlements(req.user.id);
             if(!ent?.bookingManagement)where.AND=[{status:{in:['CONFIRMED','ONGOING','COMPLETED','CANCELLED']}}];
         }
@@ -668,6 +700,9 @@ const markOngoing = async (req, res) => {
                 message: 'Only confirmed bookings can be marked as ongoing.',
             });
         }
+        if (new Date(booking.checkin).getTime() > Date.now()) {
+            return res.status(409).json({ success:false, message:'This stay has not started yet. It cannot be marked ongoing before check-in.' });
+        }
 
         const updated=await prisma.$transaction(async tx=>{const row=await tx.booking.update({where:{id:booking.id,status:'CONFIRMED'},data:{status:'ONGOING',checkedInAt:new Date()},include:{property:true,payments:true}});await audit.record(tx,req.user,'BOOKING_CHECKED_IN',row.id,{from:'CONFIRMED',to:'ONGOING'});return row;});
 
@@ -701,6 +736,9 @@ const completeBooking = async (req, res) => {
                 success: false,
                 message: 'Only ongoing bookings can be marked complete.',
             });
+        }
+        if (new Date(booking.checkout).getTime() > Date.now()) {
+            return res.status(409).json({ success:false, message:'This stay has not ended yet. It cannot be marked completed before checkout.' });
         }
 
         const updated=await prisma.$transaction(async tx=>{const row=await tx.booking.update({where:{id:booking.id,status:'ONGOING'},data:{status:'COMPLETED',completedAt:new Date()},include:{property:true,payments:true}});await audit.record(tx,req.user,'BOOKING_COMPLETED',row.id,{from:'ONGOING',to:'COMPLETED'});return row;});

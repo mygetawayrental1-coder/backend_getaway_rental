@@ -256,9 +256,11 @@ const getMyRequests = async (req, res) => {
 // Get all requests (Admin only)
 const getAllRequests = async (req, res) => {
     try {
-        const { type } = req.query;
+        const { type, status, search } = req.query;
         const where = {};
         if (type) where.type = String(type).toUpperCase();
+        if (status) { const normalized = normalizeRequestStatus(String(status)); if (!normalized) return res.status(400).json({success:false,message:'Invalid status filter.'}); where.status = normalized; }
+        if (search && String(search).trim()) { const q=String(search).trim(); where.OR=[{guestName:{contains:q,mode:'insensitive'}},{guestEmail:{contains:q,mode:'insensitive'}},{message:{contains:q,mode:'insensitive'}},{user:{is:{OR:[{email:{contains:q,mode:'insensitive'}},{firstName:{contains:q,mode:'insensitive'}},{lastName:{contains:q,mode:'insensitive'}}]}}}]; }
 
         const requests = await prisma.ownerRequest.findMany({
             where,
@@ -276,7 +278,7 @@ const getAllRequests = async (req, res) => {
 
         res.json({
             success: true,
-            data: requests
+            data: requests.map(requestResponse)
         });
     } catch (error) {
         console.error('Get all requests error:', error);
@@ -287,30 +289,53 @@ const getAllRequests = async (req, res) => {
     }
 };
 
-// Update request status (Admin only)
-const updateRequestStatus = async (req, res) => {
+const REQUEST_STATUSES = { pending:'PENDING', reviewed:'REVIEWED', approved:'APPROVED', rejected:'REJECTED' };
+function normalizeRequestStatus(value) {
+    if (typeof value !== 'string') return null;
+    return REQUEST_STATUSES[value.trim().toLowerCase()] || null;
+}
+function requestResponse(row) {
+    if (!row) return row;
+    const label = row.status ? row.status.charAt(0) + row.status.slice(1).toLowerCase() : row.status;
+    return { ...row, statusLabel: label };
+}
+async function updateOwnerRequest(req, res, { customPricingOnly = false } = {}) {
     try {
         const { id } = req.params;
-        const { status } = req.body;
-
-        const updated = await prisma.ownerRequest.update({
-            where: { id },
-            data: { status }
+        const status = normalizeRequestStatus(req.body?.status);
+        if (!status) return res.status(400).json({ success:false, message:'Status must be Approved, Rejected, or Pending.' });
+        const adminNotes = req.body?.adminNotes;
+        if (adminNotes !== undefined && adminNotes !== null && (typeof adminNotes !== 'string' || adminNotes.length > 2000))
+            return res.status(400).json({ success:false, message:'adminNotes must be text up to 2000 characters.' });
+        const existing = await prisma.ownerRequest.findUnique({ where: { id } });
+        if (!existing || (customPricingOnly && existing.type !== 'CUSTOM_PRICING'))
+            return res.status(404).json({ success:false, message:'Request not found.' });
+        const updated = await prisma.$transaction(async tx => {
+            const row = await tx.ownerRequest.update({
+                where: { id },
+                data: {
+                    status,
+                    ...(adminNotes !== undefined ? { adminNotes: adminNotes?.trim() || null } : {}),
+                    reviewedAt: new Date(),
+                    reviewedBy: req.user.id,
+                },
+                include: { user: { select: { firstName:true, lastName:true, email:true } } },
+            });
+            await require('../services/adminActionAudit.service').record(tx, req.user,
+                customPricingOnly ? 'CUSTOM_PRICING_UPDATED' : 'OWNER_REQUEST_UPDATED', id,
+                { type: existing.type, previousStatus: existing.status, status, adminNotes: row.adminNotes || null });
+            return row;
         });
-
-        res.json({
-            success: true,
-            message: `Request status updated to ${status}.`,
-            data: updated
-        });
+        res.json({ success:true, message:`Request status updated to ${status}.`, data: requestResponse(updated) });
     } catch (error) {
-        console.error('Update request status error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Failed to update request status.'
-        });
+        console.error('Update owner request error:', error);
+        res.status(500).json({ success:false, message:'Failed to update request status.' });
     }
-};
+}
+// Update request status (Admin only) — legacy route, kept working.
+const updateRequestStatus = (req, res) => updateOwnerRequest(req, res);
+// PATCH /owner-requests/custom-pricing/:id {status:'Approved'|'Rejected'|'Pending', adminNotes?}
+const updateCustomPricingRequest = (req, res) => updateOwnerRequest(req, res, { customPricingOnly:true });
 
 /** DELETE /owner-requests/:id — Admin only */
 const deleteRequest = async (req, res) => {
@@ -335,5 +360,6 @@ module.exports = {
     getAllRequests,
     getMyRequests,
     updateRequestStatus,
+    updateCustomPricingRequest,
     deleteRequest,
 };
