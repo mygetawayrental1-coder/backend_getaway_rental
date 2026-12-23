@@ -149,8 +149,15 @@ function buildPlanFeatureBullets(plan) {
   } catch {
     custom = [];
   }
+  // Older or manually edited rows may contain valid JSON of the wrong shape.
+  // Do not let one malformed plan make the entire public pricing catalog fail.
+  if (!Array.isArray(custom)) custom = [];
   for (const c of custom) {
-    const s = String(c || '').trim();
+    if (typeof c !== 'string') continue;
+    const s = c.trim();
+    // The numeric maxProperties field is the source of truth. Legacy standalone
+    // allowance bullets can contradict it after an admin changes a plan.
+    if (/^(?:up to\s+)?\d+\s+(?:property\s+listings?|properties|listings?)(?:\s+per\s+(?:plan|account))?$/i.test(s)) continue;
     if (s && !bullets.includes(s)) bullets.push(s);
   }
   return bullets;

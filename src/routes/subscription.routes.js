@@ -35,6 +35,7 @@ router.post('/recurring',authenticate,requireRole(ROLES.END_USER,ROLES.OWNER),re
 router.get('/recurring/current',authenticate,requireRole(ROLES.END_USER,ROLES.OWNER),recurring.current);
 router.post('/recurring/:id/verify',authenticate,requireRole(ROLES.END_USER,ROLES.OWNER),recurring.verify);
 router.post('/recurring/:id/cancel',authenticate,requireRole(ROLES.END_USER,ROLES.OWNER),recurring.cancel);
+router.get('/history',authenticate,requireRole(ROLES.END_USER,ROLES.OWNER),subscriptionController.billingHistory);
 router.get('/billing', authenticate, requireRole(ROLES.END_USER,ROLES.OWNER),subscriptionController.billingOverview);
 router.post('/schedule-change', authenticate, requireRole(ROLES.OWNER),subscriptionController.scheduleDowngrade);
 router.post('/clear-schedule', authenticate, requireRole(ROLES.OWNER),subscriptionController.clearSchedule);
