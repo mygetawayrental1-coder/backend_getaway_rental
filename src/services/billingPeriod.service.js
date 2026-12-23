@@ -2,7 +2,7 @@ const { error, quoteMinor } = require('./checkoutPolicy');
 
 const LEGACY = 'LEGACY';
 const PREPAID = 'PREPAID';
-const dated = sub => ['PREPAID','RECURRING'].includes(sub.billingModel);
+const dated = sub => ['PREPAID','RECURRING','MANUAL'].includes(sub?.billingModel);
 const MAX_MINOR = 2147483647;
 function interval(duration) {
   const name = String(duration || '').trim().toLowerCase();
@@ -45,7 +45,7 @@ function previewChange(sub, plan, at=new Date()) {
   const cadence=interval(plan.duration);
   const total=quoteMinor(plan,null);
   if (!dated(sub)) return {kind:'LEGACY_REVIEW',available:false,reason:'Existing purchased benefits require an explicit migration policy.',targetPlanId:plan.id};
-  if(sub.planId===plan.id) return {kind:'RENEWAL',available:false,reason:'Renewal purchase is not enabled yet.',targetPlanId:plan.id,interval:cadence,amountMinor:total};
+  if(sub.planId===plan.id){if(sub.billingModel==='RECURRING')return {kind:'RENEWAL',available:false,reason:'Automatic renewal is already managed by your recurring agreement.',targetPlanId:plan.id,interval:cadence,amountMinor:total};return {kind:'RENEWAL',available:true,action:'RENEW',targetPlanId:plan.id,interval:cadence,amountMinor:total,priceMinor:total,creditMinor:0,currency:'USD',effectiveAt:sub.endDate,extendsFrom:sub.endDate};}
   if(sub.billingInterval!==cadence) return {kind:'INTERVAL_CHANGE',available:false,reason:'Changing billing frequency requires an approved transition policy.',targetPlanId:plan.id};
   // Price alone does not prove that one plan is an entitlement upgrade.
   // These are financial previews only; no transition can be executed through this function.
@@ -57,8 +57,8 @@ function newTerms(plan, paidMinor, at=new Date()) {
   const startDate=asDate(at), billingInterval=interval(plan.duration);
   return {billingModel:PREPAID,billingInterval,billingPaidMinor:paidMinor,startDate,endDate:periodEnd(startDate,billingInterval),autoRenew:false};
 }
-function enabled() { return process.env.V21_PREPAID_BILLING_ENABLED === 'true'; }
-const activeWhere = (at=new Date()) => ({status:'ACTIVE',OR:[{billingModel:null},{billingModel:{in:['PREPAID','RECURRING']},endDate:{gt:at}}]});
+function enabled() { return require('./featureFlags.service').prepaidEnabled(); }
+const activeWhere = (at=new Date()) => ({status:'ACTIVE',OR:[{billingModel:null},{billingModel:{in:['PREPAID','RECURRING','MANUAL']},endDate:{gt:at}}]});
 function assertEnabled() {if(!enabled())throw error(503,'Subscription changes are not enabled yet.');}
 function comparePlans(current,target) {
   const limits=['maxProperties','maxPhotos','maxCalendarSyncs'];
@@ -74,7 +74,7 @@ function comparePlans(current,target) {
 function executableQuote(sub, plan, at=new Date()) {
   if(!isCurrent(sub,at))throw error(409,'Your previous plan is no longer active. Choose a new plan.');
   if(!plan || plan.status!=='Active')throw error(404,'Plan is unavailable.');
-  if(sub.planId===plan.id)throw error(409,'Your current plan is already active. Renew when the period ends.');
+  if(sub.planId===plan.id){if(sub.billingModel==='RECURRING')throw error(409,'Automatic renewal is already managed by your recurring agreement.');if(!dated(sub))throw error(409,'Historical plans require an explicit migration before renewal.');const priceMinor=quoteMinor(plan,null);return {kind:'RENEWAL',action:'RENEW',targetPlanId:plan.id,interval:interval(plan.duration),priceMinor,creditMinor:0,amountMinor:priceMinor,currency:'USD',effectiveAt:sub.endDate,extendsFrom:sub.endDate,requiresLegacyConsent:false};}
   const cadence=interval(plan.duration);
   const kind=comparePlans(sub.plan,plan);
   const priceMinor=quoteMinor(plan,null);
@@ -92,4 +92,4 @@ function confirmQuote(sub,plan,id,at=new Date()) {
   if(!q||typeof id!=='string'||q.quoteId!==id||q.sourceSubscriptionId!==sub.id||q.targetPlanId!==plan.id||q.sourceEnd!==sub.endDate.toISOString()||q.sourcePlanVersion!==sub.plan.updatedAt.toISOString()||q.targetPlanVersion!==plan.updatedAt.toISOString()||new Date(q.expiresAt)<=at||!isCurrent(sub,at))throw error(409,'Your quote expired or the plan changed. Review the latest price.');
   return q;
 }
-module.exports={LEGACY,PREPAID,interval,periodEnd,isCurrent,unusedCreditMinor,previewChange,newTerms,enabled,activeWhere,assertEnabled,comparePlans,executableQuote,savedQuote,confirmQuote};
+module.exports={LEGACY,PREPAID,dated,interval,periodEnd,isCurrent,unusedCreditMinor,previewChange,newTerms,enabled,activeWhere,assertEnabled,comparePlans,executableQuote,savedQuote,confirmQuote};

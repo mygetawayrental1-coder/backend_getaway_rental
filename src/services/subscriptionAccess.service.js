@@ -19,7 +19,7 @@ async function getActiveSubscription(userId,tx=prisma) {
 }
 
 async function countOwnerProperties(userId,tx=prisma) {
-    return tx.property.count({ where: { ownerId: userId,...(require('./propertyEntitlements.service').enabled()?{status:'Active',listingPausedByPlan:false,ownerPublicationPaused:false}:{status:{not:'Deleted'}}) } });
+    return tx.property.count({ where: require('./propertyEntitlements.service').publishedWhere(userId) });
 }
 
 function countIcalEntries(icalUrls) {
@@ -133,6 +133,8 @@ async function assertListingPayload(userId, payload = {},tx=prisma) {
     }
 
     if (!require('./propertyEntitlements.service').enabled() && isLegacyPlan(subscription.plan)) {
+        const legacyPhotoMax=subscription.plan.maxPhotos;
+        if(payload.photoCount!=null&&legacyPhotoMax!=null&&payload.photoCount>legacyPhotoMax)return{allowed:false,status:403,message:`Your ${subscription.plan.name} plan allows up to ${legacyPhotoMax} photos.`};
         const legacyEnt = planEntitlements(subscription.plan);
         if (
             (payload.isFeatured === true ||
@@ -252,8 +254,13 @@ async function getSubscriptionSummary(userId) {
     const hasBookingObligations=!!(await prisma.booking.findFirst({where:{property:{ownerId:userId},status:{in:['CONFIRMED','ONGOING','COMPLETED','CANCELLED']}},select:{id:true}}));
     const limitedOwnerAccess=!subscription&&(savedListingCount>0||await require('./ownerHistory.service').hasOwnerHistory(userId));
 
+    const limitInfo=await require('./propertyEntitlements.service').overLimitInfo(userId);
+    const paymentFailed=await require('./subscriptionLifecycle.service').paymentFailedState(userId,subscription);
     return {
         entitlementMode,savedListingCount,hasBookingObligations,limitedOwnerAccess,
+        publishedListingCount:limitInfo.publishedCount,intendedPublishedCount:limitInfo.intendedPublishedCount,
+        overLimit:limitInfo.overLimit,excessListingCount:limitInfo.excessCount,
+        paymentFailed,payment_failed:paymentFailed.failed,
         hasActiveSubscription: Boolean(subscription),
         subscription: subscription
             ? {

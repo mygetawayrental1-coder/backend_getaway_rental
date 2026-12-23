@@ -352,7 +352,12 @@ const createProperty = async (req, res) => {
             cityClassified,
             isFeatured,
             seasonalPrices: seasonalPricesRaw,
+            status: requestedStatus,
         } = req.body;
+        const isDraft = requestedStatus === 'Draft';
+        const createStatus = isDraft ? 'Draft' : (req.user.role==='ADMIN' && ['Active','Inactive','Pending'].includes(requestedStatus) ? requestedStatus : 'Active');
+        if (requestedStatus !== undefined && !['Active','Draft','Inactive','Pending'].includes(requestedStatus)) return res.status(400).json({success:false,message:'Invalid listing status.'});
+        if (req.user.role !== 'ADMIN' && ['Inactive','Pending'].includes(requestedStatus)) return res.status(400).json({success:false,message:'Owners can save a Draft or publish as Active. Inactive/Pending are admin moderation states.'});
 
         const seasonalParsed = parseSeasonalPricesInput(
             seasonalPricesRaw !== undefined ? seasonalPricesRaw : null,
@@ -373,10 +378,10 @@ const createProperty = async (req, res) => {
             images = parsed ?? (Array.isArray(req.body.images) ? req.body.images : [req.body.images]);
         }
 
-        if (images.length < 5) {
+        if (!isDraft && images.length < 5) {
             return res.status(400).json({
                 success: false,
-                message: 'Upload at least 5 photos.',
+                message: 'Upload at least 5 photos before publishing. Save as Draft to finish later.',
             });
         }
 
@@ -391,7 +396,11 @@ const createProperty = async (req, res) => {
 
         const amenitiesList = parseBodyJsonArray(amenities) ?? amenities;
 
-        const listingAccess = await assertCanCreateListing(req.user.id);
+        const listingAccess = isDraft
+            ? (await require('../services/subscriptionAccess.service').getActiveSubscription(req.user.id)
+                ? { allowed: true }
+                : { allowed:false, status:403, message:'An active subscription is required to save listings. Choose a plan on the pricing page.' })
+            : await assertCanCreateListing(req.user.id);
         if (!listingAccess.allowed && req.user.role !== 'ADMIN') {
             return res.status(listingAccess.status).json({
                 success: false,
@@ -399,7 +408,7 @@ const createProperty = async (req, res) => {
             });
         }
 
-        if (req.user.role !== 'ADMIN') {
+        if (req.user.role !== 'ADMIN' && !isDraft) {
             const entCheck = await assertListingPayload(req.user.id, {
                 photoCount: images.length,
                 icalUrls,
@@ -474,14 +483,14 @@ const createProperty = async (req, res) => {
             }
         }
 
-        if (!resolvedLocationId) {
+        if (!resolvedLocationId && !isDraft) {
             return res.status(400).json({
                 success: false,
                 message: 'Location is required. Select Country → State → City.',
             });
         }
 
-        if (!locationText || !String(locationText).trim()) {
+        if (!isDraft && (!locationText || !String(locationText).trim())) {
             return res.status(400).json({
                 success: false,
                 message: 'Location is required. Select a destination from the list.',
@@ -499,14 +508,14 @@ const createProperty = async (req, res) => {
             });
         }
         let resolvedCounty;
-        try { resolvedCounty = await require("../services/countyCatalog.service").validatePropertyCounty(prisma,resolvedLocationId,countyGeoid); } catch(e) { return res.status(e.status||500).json({success:false,message:e.status?e.message:"Could not validate county."}); }
+        try { resolvedCounty = resolvedLocationId ? await require("../services/countyCatalog.service").validatePropertyCounty(prisma,resolvedLocationId,countyGeoid) : null; } catch(e) { return res.status(e.status||500).json({success:false,message:e.status?e.message:"Could not validate county."}); }
         const slug = await ensureUniquePropertySlug(prisma, requestedSlug);
 
         const write=async (tx) => {
                 const definitions=await tx.dynamicField.findMany({where:{isActive:true}});
                 const validatedCustom=require('../services/listingFields.service').validateValues(definitions,customFields,null);
 
-                if(entitlement.enabled()&&req.user.role!=='ADMIN'){
+                if(!isDraft&&req.user.role!=='ADMIN'){
                     const access=await assertCanCreateListing(ownerId,tx);
                     if(!access.allowed)throw Object.assign(new Error(access.message),{status:access.status});
                     const check=await assertListingPayload(ownerId,{photoCount:images.length,icalUrls,personalWebsiteUrl:links.personalWebsiteUrl,virtualTourUrl:links.virtualTourUrl,socialMediaUrls:links.socialMediaUrls,cityClassified,isFeatured},tx);
@@ -514,8 +523,9 @@ const createProperty = async (req, res) => {
                 }
                 const created = await tx.property.create({
                     data: {
-                        propertyName,
-                        location: String(locationText).trim(),
+                        propertyName: propertyName || 'Untitled draft',
+                        status: createStatus,
+                        location: String(locationText || '').trim(),
                         state: stateText || null,
                         country: countryText || null,
                         latitude: latText || null,
@@ -583,7 +593,7 @@ const createProperty = async (req, res) => {
 
                 return created.id;
         };
-        const createdId=entitlement.enabled()?await require('../services/checkoutEngine.service').locked(ownerId,write):await prisma.$transaction(write,{maxWait:10000,timeout:30000});
+        const createdId=await require('../services/checkoutEngine.service').locked(ownerId,write);
 
         req.propertyImagesCommitted=true;
         const property = await prisma.property.findUnique({
@@ -615,7 +625,7 @@ const createProperty = async (req, res) => {
 
         res.status(201).json({
             success: true,
-            message: 'Property created successfully.',
+            message: isDraft ? 'Draft saved. Add at least 5 photos and publish when ready.' : 'Property created successfully.',
             data: formatPropertyResponse(property),
         });
     } catch (error) {
@@ -795,14 +805,20 @@ const getMyProperties = async (req, res) => {
             prisma.property.count({ where }),
         ]);
 
+        const limitInfo = await entitlement.overLimitInfo(req.user.id);
+        const intended = await prisma.property.findMany({where:entitlement.intendedWhere(req.user.id),select:{id:true},orderBy:[{listingPriority:'desc'},{createdAt:'asc'},{id:'asc'}]});
+        const excessIds = new Set(limitInfo.limit==null?[]:intended.slice(limitInfo.limit).map(r=>r.id));
+        const rows = formatPropertiesResponse(properties).map(row=>({...row,
+            isDraft: row.status==='Draft',
+            isPublished: row.status==='Active'&&!row.ownerPublicationPaused&&!row.listingPausedByPlan&&!excessIds.has(row.id),
+            isOverPlanLimit: excessIds.has(row.id),
+            overLimit: excessIds.has(row.id),
+        }));
         res.json({
             success: true,
-            ...formatPaginatedResponse(
-                formatPropertiesResponse(properties),
-                total,
-                pagination.page,
-                pagination.limit,
-            ),
+            listingLimit: limitInfo,
+            overLimit: limitInfo.overLimit,
+            ...formatPaginatedResponse(rows,total,pagination.page,pagination.limit),
         });
     } catch (error) {
         console.error('Get my properties error:', error);
@@ -886,7 +902,11 @@ const updateProperty = async (req, res) => {
         }
 
         if(property.status==='Deleted')return res.status(409).json({success:false,message:'Archived listings cannot be modified.'});
-        if(updateData.status!==undefined&&req.user.role==='ADMIN'&&!['Active','Inactive','Pending'].includes(updateData.status))return res.status(400).json({success:false,message:'Invalid listing status. Use deletion to archive a listing.'});
+        if(updateData.status!==undefined&&!['Active','Inactive','Pending','Draft'].includes(updateData.status))return res.status(400).json({success:false,message:'Invalid listing status. Use deletion to archive a listing.'});
+        if(updateData.status!==undefined&&req.user.role!=='ADMIN'&&!['Active','Draft'].includes(updateData.status))return res.status(400).json({success:false,message:'Owners can save a Draft or publish as Active. Inactive/Pending are admin moderation states.'});
+        if(updateData.status==='Active'&&req.user.role!=='ADMIN'&&!['Active','Draft'].includes(property.status))return res.status(409).json({success:false,message:'Only an administrator can publish a listing in moderation.'});
+        const resultingStatus=updateData.status!==undefined?updateData.status:property.status;
+        const publishing=resultingStatus==='Active'&&property.status!=='Active';
         const data = {};
         const fields = [
             'propertyName', 'location', 'state', 'country', 'latitude', 'longitude',
@@ -914,7 +934,7 @@ const updateProperty = async (req, res) => {
 
         fields.forEach(field => {
             if (field === 'personalWebsiteUrl' || field === 'virtualTourUrl') return;
-            if (field === 'status' && req.user.role !== 'ADMIN') return;
+            if (field === 'status' && req.user.role !== 'ADMIN' && !['Active','Draft'].includes(updateData[field])) return;
             if (updateData[field] !== undefined) data[field] = updateData[field];
         });
 
@@ -1027,18 +1047,22 @@ const updateProperty = async (req, res) => {
         }
 
         // Combine them if any exist, otherwise omit the field
-        if (existingImages.length > 0 || newImages.length > 0) {
+        const imagesTouched = updateData.images !== undefined || newImages.length > 0;
+        {
             const combined = [...existingImages, ...newImages];
-            if (combined.length < 5) {
+            if (resultingStatus === 'Active' && (publishing || imagesTouched) && combined.length < 5) {
                 return res.status(400).json({
                     success: false,
-                    message: 'Keep at least 5 photos.',
+                    message: 'Upload at least 5 photos before publishing.',
                 });
             }
-            data.images = stringifyJsonField(combined);
+            if (imagesTouched) data.images = stringifyJsonField(combined);
+        }
+        if (publishing && !(data.locationId ?? property.locationId)) {
+            return res.status(400).json({ success:false, message:'Select Country → State → City before publishing.' });
         }
 
-        if (req.user.role !== 'ADMIN' && !entitlement.enabled()) {
+        if (req.user.role !== 'ADMIN' && resultingStatus === 'Active' && !entitlement.enabled()) {
             let photoCount = null;
             if (data.images) {
                 try {
@@ -1100,11 +1124,21 @@ const updateProperty = async (req, res) => {
         const write=async (tx) => {
                 const fresh=await tx.property.findUnique({where:{id:property.id}});
                 if(!fresh||fresh.status==='Deleted')throw Object.assign(Error('Archived listings cannot be modified.'),{status:409});
-                if(entitlement.enabled()&&req.user.role!=='ADMIN'){
+                if(req.user.role!=='ADMIN'){
                     if(!fresh||fresh.ownerId!==req.user.id)throw Object.assign(new Error('Access denied.'),{status:403});
                     if(fresh.updatedAt.getTime()!==property.updatedAt.getTime())throw Object.assign(new Error('Listing changed. Refresh before saving.'),{status:409});
-                    const check=await assertListingPayload(req.user.id,entitlement.changedPayload(fresh,data),tx);
-                    if(!check.allowed)throw Object.assign(new Error(check.message),{status:check.status});
+                    if(resultingStatus==='Active'){
+                        if(publishing){
+                            const ent=await entitlement.getEntitlements(req.user.id,tx);
+                            if(!ent)throw Object.assign(new Error('An active hosting plan is required to publish.'),{status:403});
+                            const count=await tx.property.count({where:{...entitlement.publishedWhere(req.user.id),id:{not:property.id}}});
+                            if(count>=ent.maxProperties)throw Object.assign(new Error('Your listing limit is reached. Pause another listing or upgrade.'),{status:409});
+                            data.ownerPublicationPaused=false;data.listingPausedByPlan=false;
+                        }
+                        const payload=publishing?{photoCount:entitlement.photoCount({...fresh,...data}),icalUrls:data.icalUrls??fresh.icalUrls,personalWebsiteUrl:data.personalWebsiteUrl??fresh.personalWebsiteUrl,virtualTourUrl:data.virtualTourUrl??fresh.virtualTourUrl,socialMediaUrls:data.socialMediaUrls??fresh.socialMediaUrls,cityClassified:data.cityClassified??fresh.cityClassified,isFeatured:data.isFeatured??fresh.isFeatured}:entitlement.changedPayload(fresh,data);
+                        const check=await assertListingPayload(req.user.id,payload,tx);
+                        if(!check.allowed)throw Object.assign(new Error(check.message),{status:check.status});
+                    }
                 }
                 await tx.property.update({
                     where: { id: property.id },

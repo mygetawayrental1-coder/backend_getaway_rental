@@ -62,6 +62,7 @@ Hints:
 ║                                                            ║
 ╚════════════════════════════════════════════════════════════╝
   `);
+        require('./src/services/featureFlags.service').logFeatureFlagWarnings();
         const uploadDir = process.env.UPLOAD_DIR || './uploads';
         console.log(`Upload dir: ${require('path').resolve(uploadDir)}`);
         if (!process.env.UPLOAD_DIR || uploadDir === './uploads') {

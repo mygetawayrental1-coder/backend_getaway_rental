@@ -7,6 +7,21 @@ const { serializePlanForApi } = require('../utils/listingLinks');
 const { isPayPalConfigured } = require('../config/paypal');
 const {validatePlan}=require('../services/adminPlanValidation.service');
 const audit=require('../services/adminActionAudit.service');
+const adminSub=require('../services/adminSubscription.service');
+const billingPeriod=require('../services/billingPeriod.service');
+async function assertNoDuplicateActivePlanName(tx,{name,status,excludeId,existing}) {
+    if(status!=='Active')return;
+    const trimmed=String(name||'').trim();
+    if(existing&&existing.status==='Active'&&existing.name.trim().toLowerCase()===trimmed.toLowerCase())return; // grandfather unchanged legacy name
+    const rows=await tx.subscriptionPlan.findMany({where:{status:'Active',...(excludeId?{id:{not:excludeId}}:{})},select:{id:true,name:true}});
+    if(rows.some(r=>r.name.trim().toLowerCase()===trimmed.toLowerCase()))
+        throw Object.assign(new Error(`An active plan named "${trimmed}" already exists.`),{status:409});
+}
+function planWarning(plan){
+    return plan.priceUnit==='PER_LISTING'
+      ? 'Per-listing price: checkout charges this price once for the full listing allowance. Confirm the intended quantity model (e.g. Gold 1 listing) before changing maxProperties.'
+      : null;
+}
 
 function parseOptionalIntOrNull(value) {
     if (value === undefined) return undefined;
@@ -51,7 +66,7 @@ const getAllPlans = async (req, res) => {
         const { status } = req.query;
 
         const isAdmin = req.user?.role === 'ADMIN';
-        const where = isAdmin ? {} : { status: 'Active' };
+        const where = isAdmin ? {} : { status: 'Active', duration: { not: 'Custom' }, price: { gt: 0 } };
         if (isAdmin && status) where.status = status;
         if (isAdmin) res.set('Cache-Control','private, no-store');
 
@@ -60,7 +75,8 @@ const getAllPlans = async (req, res) => {
             orderBy: { price: 'asc' },
         });
 
-        const formattedPlans = plans.map((plan) => serializePlanForApi(plan, parseJsonField));
+        const counts = await adminSub.planSubscriberCounts(prisma, plans.map(p=>p.id));
+        const formattedPlans = plans.map((plan) => ({...serializePlanForApi(plan, parseJsonField), ...(counts.get(plan.id)||{subscriberCount:0,activeSubscriberCount:0}), entitlementWarning: planWarning(plan)}));
 
         res.json({
             success: true,
@@ -84,16 +100,17 @@ const getPlanById = async (req, res) => {
             where: { id },
         });
 
-        if (!plan || (req.user?.role !== 'ADMIN' && plan.status !== 'Active')) {
+        if (!plan || (req.user?.role !== 'ADMIN' && (plan.status !== 'Active' || plan.duration === 'Custom' || !(plan.price > 0)))) {
             return res.status(404).json({
                 success: false,
                 message: 'Plan not found.',
             });
         }
 
+        const counts = await adminSub.planSubscriberCounts(prisma, [plan.id]);
         res.json({
             success: true,
-            data: serializePlanForApi(plan, parseJsonField),
+            data: {...serializePlanForApi(plan, parseJsonField), ...(counts.get(plan.id)||{subscriberCount:0,activeSubscriberCount:0}), entitlementWarning: planWarning(plan)},
         });
     } catch (error) {
         console.error('Get plan by ID error:', error);
@@ -111,9 +128,10 @@ const createPlan = async (req, res) => {
 
         validatePlan(req.body);
         const plan = await prisma.$transaction(async tx=>{
+        await assertNoDuplicateActivePlanName(tx,{name,status:status||'Active'});
         const created=await tx.subscriptionPlan.create({
             data: {
-                name,
+                name: String(name).trim(),
                 price: parseFloat(price),
                 specialPrice: specialPrice ? parseFloat(specialPrice) : null,
                 duration,
@@ -124,11 +142,11 @@ const createPlan = async (req, res) => {
             },
         });
 
-        await audit.record(tx,req.user,'PLAN_CREATED',created.id,{name:created.name,maxProperties:created.maxProperties,price:created.price});return created;});
+        await audit.record(tx,req.user,'PLAN_CREATED',created.id,{name:created.name,maxProperties:created.maxProperties,price:created.price,entitlementWarning:planWarning(created)});return created;},{isolationLevel:'Serializable'});
         res.status(201).json({
             success: true,
             message: 'Plan created successfully.',
-            data: serializePlanForApi(plan, parseJsonField),
+            data: {...serializePlanForApi(plan, parseJsonField), subscriberCount:0, activeSubscriberCount:0, entitlementWarning: planWarning(plan)},
         });
     } catch (error) {
         if(error.status)return res.status(error.status).json({success:false,message:error.message});
@@ -158,7 +176,7 @@ const updatePlan = async (req, res) => {
         const updateData = {
             ...entitlementFieldsFromBody(req.body),
         };
-        if (name) updateData.name = name;
+        if (name) updateData.name = String(name).trim();
         if (price !== undefined) updateData.price = parseFloat(price);
         if (specialPrice !== undefined) updateData.specialPrice = specialPrice ? parseFloat(specialPrice) : null;
         if (duration) updateData.duration = duration;
@@ -171,16 +189,26 @@ const updatePlan = async (req, res) => {
         const plan = await prisma.$transaction(async tx=>{
             const fresh=await tx.subscriptionPlan.findUnique({where:{id}});
             if(!fresh||fresh.updatedAt.getTime()!==existing.updatedAt.getTime())throw Object.assign(Error('Plan changed. Refresh before saving.'),{status:409});
-            const material=Object.keys(updateData).filter(k=>!['name','features','status'].includes(k)&&updateData[k]!==fresh[k]);
-            if(material.length&&(await tx.userSubscription.count({where:{planId:id,status:{in:['ACTIVE','PENDING']}}})||await tx.recurringAgreement.count({where:{planId:id,providerTerminalAt:null}})))throw Object.assign(Error('This plan has existing subscription commitments. Create a replacement plan instead of changing its price or entitlements.'),{status:409});
+            await assertNoDuplicateActivePlanName(tx,{name:updateData.name??fresh.name,status:updateData.status??fresh.status,excludeId:id,existing:fresh});
+            const differs=(a,b)=>typeof a==='number'&&typeof b==='number'?Math.abs(a-b)>0.000001:a!==b;
+            const material=Object.keys(updateData).filter(k=>!['name','features','status'].includes(k)&&differs(updateData[k],fresh[k]));
+            const counts=await adminSub.planSubscriberCounts(tx,[id]);
+            const activeSubscribers=counts.get(id)?.activeSubscriberCount||0;
+            const pending=await tx.userSubscription.count({where:{planId:id,status:'PENDING'}});
+            const recurring=await tx.recurringAgreement.count({where:{planId:id,providerTerminalAt:null}});
+            if(material.length&&(activeSubscribers||pending||recurring))throw Object.assign(Error('This plan has existing subscribers. Material price/entitlement changes are blocked so existing subscribers keep their agreed terms until period end. Create a replacement plan instead.'),{status:409});
             const next=await tx.subscriptionPlan.update({where:{id},data:updateData});
-            await audit.record(tx,req.user,'PLAN_UPDATED',id,{fields:Object.keys(updateData),previousMaxProperties:fresh.maxProperties,maxProperties:next.maxProperties,previousStatus:fresh.status,status:next.status});return next;
+            await audit.record(tx,req.user,'PLAN_UPDATED',id,{fields:Object.keys(updateData),materialFields:material,previousMaxProperties:fresh.maxProperties,maxProperties:next.maxProperties,previousStatus:fresh.status,status:next.status,subscriberCount:counts.get(id)?.subscriberCount||0,activeSubscriberCount:activeSubscribers,grandfatheredActiveSubscribers:activeSubscribers,grandfatherNote:activeSubscribers?'Existing subscribers keep this plan entitlements until their period end.':null,entitlementWarning:planWarning(next)});return {...next,...(counts.get(id)||{subscriberCount:0,activeSubscriberCount:0}),affectedCount:activeSubscribers,grandfatheredCount:activeSubscribers};
         },{isolationLevel:'Serializable'});
 
+        const {subscriberCount,activeSubscriberCount,affectedCount,grandfatheredCount,...planRow}=plan;
         res.json({
             success: true,
-            message: 'Plan updated successfully.',
-            data: serializePlanForApi(plan, parseJsonField),
+            message: planRow.status==='Inactive'&&existing.status==='Active'
+              ? `Plan deactivated. ${affectedCount} active subscriber(s) keep their entitlements until their period end.`
+              : 'Plan updated successfully.',
+            affectedCount, grandfatheredCount,
+            data: {...serializePlanForApi(planRow, parseJsonField), subscriberCount, activeSubscriberCount, affectedCount, grandfatheredCount, entitlementWarning: planWarning(planRow)},
         });
     } catch (error) {
         if(error.status)return res.status(error.status).json({success:false,message:error.message});
@@ -207,12 +235,14 @@ const deletePlan = async (req, res) => {
             });
         }
 
-        const plan=await prisma.$transaction(async tx=>{
+        const result=await prisma.$transaction(async tx=>{
+            const counts=await adminSub.planSubscriberCounts(tx,[id]);
+            const c=counts.get(id)||{subscriberCount:0,activeSubscriberCount:0};
             const next=await tx.subscriptionPlan.update({where:{id},data:{status:'Inactive'}});
-            await audit.record(tx,req.user,'PLAN_DEACTIVATED',id,{previousStatus:existing.status,status:'Inactive'});
-            return next;
+            await audit.record(tx,req.user,'PLAN_DEACTIVATED',id,{previousStatus:existing.status,status:'Inactive',...c,affectedCount:c.activeSubscriberCount,grandfatheredCount:c.activeSubscriberCount,grandfatherNote:'Existing subscribers keep entitlements until period end.'});
+            return {plan:next,...c};
         });
-        res.json({success:true,softDeleted:true,message:'Plan deactivated. Existing subscription and payment history is preserved.',data:plan});
+        res.json({success:true,softDeleted:true,affectedCount:result.activeSubscriberCount,grandfatheredCount:result.activeSubscriberCount,message:`Plan deactivated. ${result.activeSubscriberCount} active subscriber(s) keep their entitlements until their period end; subscription and payment history is preserved.`,data:{...serializePlanForApi(result.plan,parseJsonField),subscriberCount:result.subscriberCount,activeSubscriberCount:result.activeSubscriberCount,affectedCount:result.activeSubscriberCount,grandfatheredCount:result.activeSubscriberCount}});
     } catch (error) {
         console.error('Delete plan error:', error);
         res.status(500).json({
@@ -234,35 +264,37 @@ const subscribe = async (req, res) => {
     }
 };
 
-// Get current user's subscription
+// Get current user's subscription (includes expired/cancelled history)
 const getMySubscription = async (req, res) => {
     try {
         const userId = req.user.id;
-
-        const {activeWhere}=require('../services/billingPeriod.service');
-        const active=await prisma.userSubscription.findFirst({where:{userId,...activeWhere()},include:{plan:true,payment:true}});
-        const subscription = active || await prisma.userSubscription.findFirst({
-            where: {
-                userId,
-                status: { in: ['PENDING', 'COMPLETED'] },
-            },
-            orderBy: { createdAt: 'desc' },
-            include: {
-                plan: true,
-                payment: true,
-            },
+        const {activeWhere}=billingPeriod;
+        const include={plan:true,payment:true};
+        const active=await prisma.userSubscription.findFirst({where:{userId,...activeWhere()},include,orderBy:[{endDate:'desc'},{createdAt:'desc'}]});
+        const latest = active || await prisma.userSubscription.findFirst({
+            where: { userId, status: { in: ['PENDING', 'EXPIRED', 'CANCELLED', 'ACTIVE'] } },
+            orderBy: { createdAt: 'desc' }, include,
         });
-
-        res.json({
-            success: true,
-            data: subscription,
+        const historyRows=await prisma.userSubscription.findMany({
+            where:{userId,status:{in:['ACTIVE','EXPIRED','CANCELLED']}},
+            orderBy:{createdAt:'desc'},take:20,include,
         });
+        const lifecycle=require('../services/subscriptionLifecycle.service');
+        const history=historyRows.map(lifecycle.historyRow);
+        const paymentFailed=await lifecycle.paymentFailedState(userId,active);
+        const amountMinor=latest?(latest.payment?Math.round(latest.payment.amount*100):(latest.checkoutAmountMinor??latest.billingPaidMinor??null)):null;
+        const data=latest?{...latest,
+            amount:amountMinor==null?null:amountMinor/100,amountMinor,
+            currency:latest.payment?.currency||latest.checkoutCurrency||'USD',
+            paymentStatus:latest.payment?.status||null,
+            paymentFailed:paymentFailed.failed,payment_failed:paymentFailed.failed,
+            isExpired:latest.status==='EXPIRED'||(latest.status==='ACTIVE'&&!billingPeriod.isCurrent(latest)),
+            history,
+        }:null;
+        res.json({ success: true, data, history, paymentFailed, payment_failed: paymentFailed.failed });
     } catch (error) {
         console.error('Get my subscription error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Failed to fetch subscription.',
-        });
+        res.status(500).json({ success: false, message: 'Failed to fetch subscription.' });
     }
 };
 
@@ -271,7 +303,7 @@ const previewPlanChange = async (req,res) => {
         const {previewChange} = require('../services/billingPeriod.service');
         if (typeof req.body?.planId !== 'string' || !req.body.planId) return res.status(400).json({success:false,message:'Select a plan.'});
         const result = await require('../services/checkoutEngine.service').locked(req.user.id, async tx => {
-            const sub=await tx.userSubscription.findFirst({where:{userId:req.user.id,status:'ACTIVE'},include:{plan:true}});
+            const sub=await tx.userSubscription.findFirst({where:{userId:req.user.id,...billing.activeWhere()},include:{plan:true},orderBy:[{endDate:'desc'},{createdAt:'desc'}]});
             const plan=await tx.subscriptionPlan.findUnique({where:{id:req.body.planId}});
             const billing=require('../services/billingPeriod.service');
             if(!billing.enabled())return previewChange(sub,plan);
@@ -289,8 +321,9 @@ const previewPlanChange = async (req,res) => {
 const adminAssignSubscription = async (req, res) => {
     try {
         const { userId } = req.params;
-        const { planId, isCustom, customName, customMaxProperties, reason, expectedSubscriptionId } = req.body;
-        if(reason!==undefined&&(typeof reason!=='string'||!reason.trim()||reason.length>500))return res.status(400).json({success:false,message:'Enter a valid administrative reason.'});
+        const { planId, isCustom, customName, customMaxProperties, reason, expectedSubscriptionId, durationDays, endDate, confirmLifetime } = req.body;
+        let cleanReason;
+        try{cleanReason=adminSub.requireReason(reason);}catch(e){return res.status(e.status||400).json({success:false,message:e.message});}
         if(isCustom===true)validatePlan({name:customName||'Custom manual plan',price:0,duration:'Custom',maxProperties:customMaxProperties??1},null,{manualCustom:true});
         if(isCustom!==undefined&&typeof isCustom!=='boolean')return res.status(400).json({success:false,message:'Invalid custom plan selection.'});
         const { locked } = require('../services/checkoutEngine.service');
@@ -302,19 +335,23 @@ const adminAssignSubscription = async (req, res) => {
                 throw Object.assign(new Error('Resolve the customer checkout before assigning a plan.'), { status: 409 });
             const current=await tx.userSubscription.findFirst({where:{userId,...require('../services/billingPeriod.service').activeWhere()},include:{payment:true}});
             if(expectedSubscriptionId!==undefined&&(current?.id??null)!==expectedSubscriptionId)throw Object.assign(Error('Subscription changed. Refresh before assigning.'),{status:409});
-            if(current&&(current.billingModel||current.payment))throw Object.assign(Error('Resolve the existing paid subscription before assigning a manual plan.'),{status:409});
+            if(current&&(current.payment||['PREPAID','RECURRING'].includes(current.billingModel)))throw Object.assign(Error('Resolve the existing paid subscription before assigning a manual plan. Use subscription manage actions for paid plans.'),{status:409});
             const plan = isCustom ? await tx.subscriptionPlan.create({ data: {
-                name: customName || 'Custom manual plan', price: 0, duration: 'Custom',
+                name: (customName||'Custom manual plan').trim(), price: 0, duration: 'Custom',
                 maxProperties: Math.max(1, parseInt(customMaxProperties, 10) || 1),
                 features: JSON.stringify(['Custom manual limits']), status: 'Inactive'
             } }) : await tx.subscriptionPlan.findUnique({ where: { id: planId || '' } });
             if (!plan||(!isCustom&&plan.status!=='Active')) throw Object.assign(new Error('Active plan not found.'), { status: 404 });
-            await tx.userSubscription.updateMany({ where: { userId, status: 'ACTIVE' }, data: { status: 'CANCELLED' } });
+            const now=new Date();
+            const resolved=adminSub.resolveAssignEnd({plan,durationDays,endDate,confirmLifetime},now);
+            await tx.userSubscription.updateMany({ where: { userId, status: 'ACTIVE' }, data: { status: 'CANCELLED', billingEndedReason:'REPLACED_BY_MANUAL_ASSIGN', billingCancelAt:null, billingNextPlanId:null } });
             const result = await tx.userSubscription.create({ data: {
-                userId, planId: plan.id, status: 'ACTIVE', endDate: new Date('9999-12-31T00:00:00.000Z')
+                userId, planId: plan.id, status: 'ACTIVE', startDate: now, endDate: resolved.endDate,
+                billingModel:'MANUAL', billingInterval:adminSub.intervalForPlan(plan), billingPaidMinor:0, autoRenew:false,
             }, include: { plan: true } });
             await tx.user.update({ where: { id: userId }, data: { role: 'OWNER' } });
-            await audit.record(tx,req.user,'MANUAL_SUBSCRIPTION_ASSIGNED',userId,{subscriptionId:result.id,planId:plan.id,previousSubscriptionId:current?.id??null,reason:reason?.trim()??'Legacy admin assignment'});
+            await require('../services/propertyEntitlements.service').reconcileListingLimit(tx,userId).catch(()=>null);
+            await audit.record(tx,req.user,'MANUAL_SUBSCRIPTION_ASSIGNED',userId,{subscriptionId:result.id,planId:plan.id,previousSubscriptionId:current?.id??null,reason:cleanReason,endDate:resolved.endDate.toISOString(),durationDays:resolved.durationDays,confirmLifetime:confirmLifetime===true});
             return result;
         });
         res.json({ success: true, message: 'Subscription assigned successfully.', data: sub });
@@ -333,7 +370,7 @@ const adminRevokeManual=async(req,res)=>{
    if(await tx.userSubscription.findFirst({where:{userId,OR:[{status:'PENDING'},{checkoutReviewReason:{not:null}}]}}))throw Object.assign(Error('Resolve the pending checkout first.'),{status:409});
    const current=await tx.userSubscription.findFirst({where:{userId,...require('../services/billingPeriod.service').activeWhere()},include:{payment:true}});
    if(!current||current.id!==subscriptionId)throw Object.assign(Error('Subscription changed. Refresh before revoking.'),{status:409});
-   if(current.billingModel||current.payment)throw Object.assign(Error('Paid access cannot be revoked through manual grant management.'),{status:409});
+   if(current.payment||['PREPAID','RECURRING'].includes(current.billingModel))throw Object.assign(Error('Paid access cannot be revoked through manual grant management. Use subscription manage actions.'),{status:409});
    const row=await tx.userSubscription.update({where:{id:current.id},data:{status:'CANCELLED',billingEndedReason:'ADMIN_MANUAL_REVOKED'}});
    await tx.user.updateMany({where:{id:userId,role:'OWNER'},data:{role:'END_USER'}});
    await audit.record(tx,req.user,'MANUAL_SUBSCRIPTION_REVOKED',userId,{subscriptionId:row.id,reason:reason.trim()});
@@ -365,10 +402,17 @@ const cancelSubscription = async (req, res) => {
 };
 
 const billingConfig=async(req,res)=>{
-  try{const billing=require('../services/billingPeriod.service'),recurring=require('../services/recurringBilling.service');res.json({success:true,data:{enabled:billing.enabled(),recurringPlanIds:await recurring.availablePlanIds()}});}
+  try{const billing=require('../services/billingPeriod.service'),recurring=require('../services/recurringBilling.service');res.json({success:true,data:{enabled:billing.enabled(),featureFlags:require('../services/featureFlags.service').featureFlags(),recurringPlanIds:await recurring.availablePlanIds()}});}
   catch(e){res.status(503).json({success:false,message:'Billing configuration unavailable.'});}
 };
 const lifecycleHandler=operation=>async(req,res)=>{try{const service=require('../services/subscriptionLifecycle.service');const data=await service[operation](req.user.id,req.body);res.json({success:true,data});}catch(err){res.status(err.status||500).json({success:false,message:err.status?err.message:'Subscription operation unavailable.'});}};
+const adminManageSubscription=async(req,res)=>{
+  try{
+    const data=await adminSub.manageSubscription(req.user,req.params.userId,req.body||{});
+    const labels={cancel_period_end:'Cancellation scheduled for the period end.',cancel_immediate:'Subscription cancelled immediately.',expire:'Subscription expired.',set_end_date:'Subscription end date updated.'};
+    res.json({success:true,message:labels[req.body.action]||'Subscription updated.',data});
+  }catch(err){res.status(err.status||500).json({success:false,message:err.status?err.message:'Subscription manage failed.'});}
+};
 const billingHistory=async(req,res)=>{try{res.set('Cache-Control','private, no-store');res.json({success:true,data:await require('../services/ownerBillingHistory.service').history(req.user.id,req.query)});}catch(err){res.status(err.status||500).json({success:false,message:err.status?err.message:'Billing history unavailable.'});}};
 module.exports = {
     billingHistory,
@@ -385,6 +429,7 @@ module.exports = {
     getMySubscription,
     cancelSubscription,
     adminAssignSubscription,
+    adminManageSubscription,
     adminRevokeManual,
     previewPlanChange,
 };

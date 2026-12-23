@@ -314,6 +314,16 @@ const createGuestRequest = async (req, res) => {
                     quotedServiceFee: fees.serviceFee,
                     quotedDynamicFees: fees.dynamicFees,
                     quotedTotal: fees.total,
+                    estimateBreakdown: {
+                        nights: stayQuote.nights,
+                        nightlyBreakdown: stayQuote.nightlyBreakdown,
+                        subtotal: stayQuote.subtotal,
+                        serviceFee: fees.serviceFee,
+                        dynamicFees: fees.dynamicFees,
+                        total: fees.total,
+                        currency: 'USD',
+                        note: TEMP_QUOTE_NOTE,
+                    },
                 };
             }
         }
@@ -383,6 +393,13 @@ const createGuestRequest = async (req, res) => {
                     Object.keys(customFieldsClean).length > 0
                         ? JSON.stringify(customFieldsClean)
                         : null,
+                quotedNights: quote.nights,
+                quotedNightlyRate: quote.quotedNightlyRate,
+                quotedSubtotal: quote.quotedSubtotal,
+                quotedServiceFee: quote.quotedServiceFee,
+                quotedDynamicFees: quote.quotedDynamicFees,
+                quotedTotal: quote.quotedTotal,
+                estimateBreakdown: quote.estimateBreakdown || null,
                 status: 'NEW',
             },
             include: {
@@ -453,7 +470,7 @@ const createGuestRequest = async (req, res) => {
             success: true,
             message:
                 'Your request was submitted. Check your email for confirmation — the owner will respond soon.',
-            data: guestRequest,
+            data: { ...guestRequest, estimate: guestRequest.estimateBreakdown || null, estimateTotal: guestRequest.quotedTotal },
         });
     } catch (error) {
         if(error.status)return res.status(error.status).json({success:false,message:error.message});
@@ -507,16 +524,28 @@ const getOwnerGuestRequests = async (req, res) => {
                 orderBy: { createdAt: 'desc' },
                 include: {
                     property: {
-                        select: { propertyName: true, location: true, images: true },
+                        select: { propertyName: true, location: true, images: true, status: true, ownerId: true, ownerPublicationPaused: true, listingPausedByPlan: true },
                     },
                 },
             }),
             prisma.guestRequest.count({ where }),
         ]);
+        const ent = await entitlement.getEntitlements(userId);
+        const canHost = !!ent?.bookingManagement;
+        const rows = requests.map(r => {
+            const orphanReason = r.property?.status === 'Deleted' ? 'PROPERTY_ARCHIVED'
+                : r.property?.status !== 'Active' ? 'PROPERTY_NOT_PUBLISHED'
+                : (r.property.ownerPublicationPaused || r.property.listingPausedByPlan) ? 'PROPERTY_PAUSED'
+                : !canHost ? 'OWNER_PLAN_INACTIVE' : null;
+            return { ...r, estimate: r.estimateBreakdown || null, estimateTotal: r.quotedTotal ?? null,
+                isOrphan: !!orphanReason, orphanReason,
+                canAccept: !orphanReason && PENDING_REQUEST_STATUSES.includes(r.status),
+                canRejectOrArchive: PENDING_REQUEST_STATUSES.includes(r.status) };
+        });
 
         res.json({
             success: true,
-            ...formatPaginatedResponse(requests, total, pagination.page, pagination.limit),
+            ...formatPaginatedResponse(rows, total, pagination.page, pagination.limit),
         });
     } catch (error) {
         console.error('Get owner guest requests error:', error);
@@ -599,6 +628,10 @@ const updateGuestRequestStatus = async (req, res) => {
                 property: {
                     select: {
                         propertyName: true,
+                        status: true,
+                        ownerPublicationPaused: true,
+                        listingPausedByPlan: true,
+                        customFields: true,
                         nightlyRate: true,
                         weekendRate: true,
                         seasonalPrices: {
@@ -611,6 +644,7 @@ const updateGuestRequestStatus = async (req, res) => {
                                 email: true,
                                 firstName: true,
                                 lastName: true,
+                                isActive: true,
                                 paymentInstructions: true,
                             },
                         },
@@ -636,6 +670,21 @@ const updateGuestRequestStatus = async (req, res) => {
         const previousStatus = request.status;
         if(previousStatus==='ACCEPTED'&&status!=='ACCEPTED')return res.status(409).json({success:false,message:'Manage the confirmed reservation from Bookings instead.'});
         if(status==='ACCEPTED'&&previousStatus==='ACCEPTED')return res.json({success:true,message:'Request already accepted.',data:request});
+        if(['REJECTED','CLOSED'].includes(previousStatus)&&status!==previousStatus)
+            return res.status(409).json({success:false,code:'REQUEST_CLOSED',message:'This request is already rejected/closed and cannot be reopened.'});
+        if(status==='ACCEPTED'&&!PENDING_REQUEST_STATUSES.includes(previousStatus))
+            return res.status(409).json({success:false,code:'REQUEST_NOT_PENDING',message:'Only a pending request can be accepted.'});
+        if(status==='ACCEPTED'){
+            const orphanReason = request.property.status==='Deleted' ? 'the listing was archived'
+                : request.property.status!=='Active' ? 'the listing is not published'
+                : (request.property.ownerPublicationPaused||request.property.listingPausedByPlan) ? 'the listing is paused'
+                : !request.property.owner.isActive ? 'the owner account is inactive' : null;
+            if(orphanReason)return res.status(409).json({success:false,code:'ORPHAN_LEAD',message:`This lead cannot be accepted because ${orphanReason}. Reject or archive (close/delete) it instead.`,canRejectOrArchive:true});
+            if(req.user.role!=='ADMIN'){
+                const ent=await entitlement.getEntitlements(request.property.owner.id);
+                if(!ent?.bookingManagement)return res.status(409).json({success:false,code:'ORPHAN_LEAD',message:'This lead cannot be accepted because the owner plan is not active. Renew the plan, or reject/archive the lead.',canRejectOrArchive:true});
+            }
+        }
         let updated;
 
         const mailData = {
@@ -673,8 +722,17 @@ const updateGuestRequestStatus = async (req, res) => {
                 weekendRate,
                 seasons: request.property.seasonalPrices || [],
             });
-            const nights = Math.max(1, quote.nights || calculateNights(checkin, checkout));
-            const totalAmount = quote.subtotal;
+            const nights = Math.max(1, request.quotedNights || quote.nights || calculateNights(checkin, checkout));
+            let estimate = request.estimateBreakdown && typeof request.estimateBreakdown === 'object' ? request.estimateBreakdown : null;
+            if (!estimate) {
+                const [charges, definitions] = await Promise.all([
+                    prisma.bookingCharge.findMany({ where: { isActive: true } }),
+                    prisma.dynamicField.findMany({ where: { isActive: true, section: 'pricing' } }),
+                ]);
+                const fees = require('../services/guestQuote.service').estimateFees(quote.subtotal, charges, request.property.customFields, definitions);
+                estimate = { nights, nightlyBreakdown: quote.nightlyBreakdown, subtotal: quote.subtotal, serviceFee: fees.serviceFee, dynamicFees: fees.dynamicFees, total: fees.total, currency:'USD', note: TEMP_QUOTE_NOTE };
+            }
+            const totalAmount = request.quotedTotal ?? estimate.total ?? quote.subtotal;
 
             try {
                 const txResult = await prisma.$transaction(async (tx) => {
@@ -715,6 +773,11 @@ const updateGuestRequestStatus = async (req, res) => {
                             nightlyRate,
                             weekendRate,
                             totalAmount,
+                            estimatedSubtotal: request.quotedSubtotal ?? estimate.subtotal ?? quote.subtotal,
+                            estimatedServiceFee: request.quotedServiceFee ?? estimate.serviceFee ?? 0,
+                            estimatedDynamicFees: request.quotedDynamicFees ?? estimate.dynamicFees ?? 0,
+                            estimatedTotal: totalAmount,
+                            estimateBreakdown: estimate,
                             status: 'CONFIRMED',
                             confirmedAt: new Date(),
                         },
@@ -737,7 +800,7 @@ const updateGuestRequestStatus = async (req, res) => {
                     });
                 }
 
-                updated = txResult.reqRow;
+                updated = { ...txResult.reqRow, booking: txResult.booking, estimate: txResult.booking.estimateBreakdown, estimateTotal: txResult.booking.estimatedTotal };
 
                 const overlappingPending = await prisma.guestRequest.findMany({
                     where: {

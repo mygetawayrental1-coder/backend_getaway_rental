@@ -81,11 +81,18 @@ const uploadDir = process.env.UPLOAD_DIR || './uploads';
 app.use('/uploads', express.static(path.resolve(uploadDir),{dotfiles:'deny',index:false,redirect:false}));
 
 // Health check
+app.get('/health', (req, res) => {
+    const featureFlags = require('./services/featureFlags.service').featureFlags();
+    res.json({ success: true, status: 'ok', featureFlags, warnings: featureFlags.warnings });
+});
 app.get('/', (req, res) => {
+    const featureFlags = require('./services/featureFlags.service').featureFlags();
     res.json({
         success: true,
         message: 'MyGatewayRental API is running',
         version: '1.0.0',
+        featureFlags,
+        warnings: featureFlags.warnings,
         endpoints: {
             auth: '/auth',
             properties: '/properties',

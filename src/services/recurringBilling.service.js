@@ -8,13 +8,13 @@ const lock=(id,fn)=>require('./checkoutEngine.service').locked(id,fn);
 const terminal=['CANCELLED','EXPIRED'];
 const DAY=86400000;
 const openWhere={OR:[{status:{notIn:terminal}},{reviewReason:{not:null}}]};
-const enabled=()=>billing.enabled()&&process.env.V21_RECURRING_BILLING_ENABLED==='true'&&isPayPalConfigured();
+const enabled=()=>billing.enabled()&&require('./featureFlags.service').recurringEnabled()&&isPayPalConfigured();
 async function assertNoBlockingAgreement(tx,userId){
   if(await tx.recurringAgreement.findFirst({where:{userId,...openWhere},select:{id:true}}))
     throw error(409,'Resolve or cancel automatic renewal before starting another purchase or changing plans.');
 }
 function publicAgreement(a){
-  return a?{id:a.id,planId:a.planId,status:a.status,providerStatus:a.providerStatus,amountMinor:a.amountMinor,currency:'USD',interval:a.interval,reviewRequired:!!a.reviewReason,cancelRequested:!!a.cancelRequestedAt,hasProviderReference:!!a.providerId,approvalUrl:a.status==='APPROVAL_PENDING'&&!a.cancelRequestedAt?a.approvalUrl:null}:null;
+  return a?{id:a.id,planId:a.planId,status:a.status,providerStatus:a.providerStatus,amountMinor:a.amountMinor,currency:'USD',interval:a.interval,paymentFailed:a.reviewReason==='PAYMENT_FAILED',payment_failed:a.reviewReason==='PAYMENT_FAILED',reviewRequired:!!a.reviewReason&&a.reviewReason!=='PAYMENT_FAILED',cancelRequested:!!a.cancelRequestedAt,hasProviderReference:!!a.providerId,approvalUrl:a.status==='APPROVAL_PENDING'&&!a.cancelRequestedAt?a.approvalUrl:null}:null;
 }
 async function currentAgreement(userId){
   return prisma.recurringAgreement.findFirst({where:{userId,...openWhere},orderBy:{createdAt:'desc'}});
@@ -97,7 +97,7 @@ function saleShape(s,a){
   return {id:s.id,paidAt:at,amountMinor:minor(gross.value),status:s.status,agreementId:a.id};
 }
 async function applySales(tx,a,remote,sales){
-  let review=['CREATE_OUTCOME_UNKNOWN','RECURRING_PAYMENT_PENDING'].includes(a.reviewReason)?null:a.reviewReason;
+  let review=['CREATE_OUTCOME_UNKNOWN','RECURRING_PAYMENT_PENDING','PAYMENT_FAILED'].includes(a.reviewReason)?null:a.reviewReason;
   for(const s of sales.sort((x,y)=>new Date(x.time)-new Date(y.time)||String(x.id).localeCompare(String(y.id)))){
     const data=saleShape(s,a);
     const prior=await tx.recurringSale.findUnique({where:{id:data.id}});
@@ -113,6 +113,8 @@ async function applySales(tx,a,remote,sales){
       if(term&&['REFUNDED','REVERSED'].includes(data.status)&&term.status==='ACTIVE')await tx.userSubscription.update({where:{id:term.id},data:{status:'CANCELLED',billingEndedReason:'RECURRING_PAYMENT_REVERSED',autoRenew:false}});
       continue;
     }
+    if(['FAILED','DECLINED'].includes(data.status)){if(!review)review='PAYMENT_FAILED';continue;}
+    if(data.status==='COMPLETED'&&review==='PAYMENT_FAILED')review=null;
     if(data.status!=='COMPLETED'||term||prior?.retainedMinor===0)continue;
     if(data.amountMinor!==a.amountMinor){review='RECURRING_AMOUNT_MISMATCH';continue;}
     if(review)continue;
@@ -131,6 +133,7 @@ async function applySales(tx,a,remote,sales){
   }
   const active=await tx.userSubscription.findFirst({where:{userId:a.userId,...billing.activeWhere()}});
   await tx.user.updateMany({where:{id:a.userId,role:{in:['OWNER','END_USER']}},data:{role:active?'OWNER':'END_USER'}});
+  await require('./propertyEntitlements.service').reconcileListingLimit(tx,a.userId).catch(()=>null);
   return review;
 }
 async function reconcile(providerId,{saleId,expectedAgreementId}={}){

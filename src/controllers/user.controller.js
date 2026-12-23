@@ -1,6 +1,7 @@
 const prisma = require('../config/database');
 const { getPagination, formatPaginatedResponse } = require('../utils/helpers');
 const { reconcileAllNonAdminRoles } = require('../services/subscriptionAccess.service');
+const { activeWhere } = require('../services/billingPeriod.service');
 
 const ALLOWED_ROLES = ['ADMIN', 'OWNER', 'END_USER'];
 
@@ -22,11 +23,11 @@ const getAllUsers = async (req, res) => {
         if (isActive === 'true' || isActive === '1') where.isActive = true;
         if (isActive === 'false' || isActive === '0') where.isActive = false;
         if (subscribed === 'true' || subscribed === '1') {
-            where.subscriptions = { some: { status: 'ACTIVE' } };
+            where.subscriptions = { some: activeWhere() };
         }
         if (subscribed === 'false' || subscribed === '0' || subscribed === 'none') {
             where.NOT = {
-                subscriptions: { some: { status: 'ACTIVE' } },
+                subscriptions: { some: activeWhere() },
             };
         }
         if (search) {
@@ -59,11 +60,9 @@ const getAllUsers = async (req, res) => {
                         select: { ownedProperties: true, inquiries: true },
                     },
                     subscriptions: {
-                        where: {
-                            status: 'ACTIVE',
-                        },
+                        where: activeWhere(),
                         take: 1,
-                        orderBy: { createdAt: 'desc' },
+                        orderBy: [{ endDate: 'desc' }, { createdAt: 'desc' }],
                         include: {
                             plan: { select: { id: true, name: true, maxProperties: true } },
                         },
@@ -80,9 +79,15 @@ const getAllUsers = async (req, res) => {
                 ...rest,
                 subscription: activeSub
                     ? {
+                          id: activeSub.id,
+                          planId: activeSub.planId,
                           planName: activeSub.plan.name,
                           maxProperties: activeSub.plan.maxProperties,
-                          endDate: activeSub.endDate,
+                          status: activeSub.status,
+                          billingModel: activeSub.billingModel,
+                          startDate: activeSub.startDate,
+                          endDate: activeSub.billingModel ? activeSub.endDate : null,
+                          billingCancelAt: activeSub.billingCancelAt,
                       }
                     : null,
             };
@@ -207,7 +212,7 @@ const updateUser = async (req, res) => {
 
                 if (role === 'OWNER') {
                     const activeSub = await prisma.userSubscription.findFirst({
-                        where: { userId: id, status: 'ACTIVE' },
+                        where: { userId: id, ...activeWhere() },
                     });
                     if (!activeSub) {
                         return res.status(400).json({
@@ -233,7 +238,7 @@ const updateUser = async (req, res) => {
                 if(updateData.role)await require('../services/recurringBilling.service').assertNoBlockingAgreement(tx,id);
                 const pending = await tx.userSubscription.findFirst({ where: { userId: id, OR: [{ status: 'PENDING' }, { checkoutReviewReason: { not: null } }] } });
                 if (pending && updateData.role) throw Object.assign(new Error('Resolve the pending checkout before changing roles.'), { status: 409 });
-                if (updateData.role === 'END_USER') await tx.userSubscription.updateMany({ where: { userId: id, status: 'ACTIVE' }, data: { status: 'CANCELLED' } });
+                if (updateData.role === 'END_USER') await tx.userSubscription.updateMany({ where: { userId: id, ...activeWhere() }, data: { status: 'CANCELLED' } });
             }
             return tx.user.update({
             where: { id },
@@ -330,11 +335,7 @@ const getAllOwners = async (req, res) => {
         // Owners list = OWNER role (active plan). Use subscribed=true for plan filter too.
         const where = { role: 'OWNER' };
         if (subscribedOnly) {
-            where.subscriptions = {
-                some: {
-                    status: 'ACTIVE',
-                },
-            };
+            where.subscriptions = { some: activeWhere() };
         }
         if (search) {
             where.AND = [
@@ -370,11 +371,9 @@ const getAllOwners = async (req, res) => {
                         select: { ownedProperties: true },
                     },
                     subscriptions: {
-                        where: {
-                            status: 'ACTIVE',
-                        },
+                        where: activeWhere(),
                         take: 1,
-                        orderBy: { createdAt: 'desc' },
+                        orderBy: [{ endDate: 'desc' }, { createdAt: 'desc' }],
                         include: {
                             plan: { select: { id: true, name: true, maxProperties: true } },
                         },
@@ -455,11 +454,9 @@ const getOwnerById = async (req, res) => {
                     },
                 },
                 subscriptions: {
-                    where: {
-                        status: { in: ['ACTIVE', 'Active'] },
-                    },
+                    where: activeWhere(),
                     take: 1,
-                    orderBy: { createdAt: 'desc' },
+                    orderBy: [{ endDate: 'desc' }, { createdAt: 'desc' }],
                     include: {
                         plan: {
                             select: {

@@ -38,9 +38,9 @@ async function enrichWithReviewStats(properties) {
 function buildOrder(sort) {
     switch (sort) {
         case 'price_asc':
-            return { nightlyRate: 'asc' };
+            return [{ displayPrice: 'asc' }, { nightlyRate: 'asc' }];
         case 'price_desc':
-            return { nightlyRate: 'desc' };
+            return [{ displayPrice: 'desc' }, { nightlyRate: 'desc' }];
         case 'name_asc':
             return { propertyName: 'asc' };
         case 'name_desc':
@@ -158,10 +158,10 @@ exports.searchProperties = async (req, res) => {
         const minP = price_min ? parseInt(price_min, 10) : null;
         const maxP = price_max ? parseInt(price_max, 10) : null;
         if (minP !== null && !Number.isNaN(minP)) {
-            where.nightlyRate = { ...(where.nightlyRate || {}), gte: minP };
+            where.displayPrice = { ...(where.displayPrice || {}), gte: minP };
         }
         if (maxP !== null && !Number.isNaN(maxP)) {
-            where.nightlyRate = { ...(where.nightlyRate || {}), lte: maxP };
+            where.displayPrice = { ...(where.displayPrice || {}), lte: maxP };
         }
 
         if (amenities) {
