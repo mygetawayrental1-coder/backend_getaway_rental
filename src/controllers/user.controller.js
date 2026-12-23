@@ -96,9 +96,10 @@ const getAllUsers = async (req, res) => {
                           startDate: activeSub.startDate,
                           endDate: activeSub.billingModel ? activeSub.endDate : null,
                           billingCancelAt: activeSub.billingCancelAt,
+                          // Status stays the real subscription status (ACTIVE);
+                          // a failed renewal is the separate paymentFailed flag.
                           paymentFailed: pf.failed,
                           payment_failed: pf.failed,
-                          ...(pf.failed ? { status: 'payment_failed' } : {}),
                       }
                     : (pf.failed ? { status: 'payment_failed', paymentFailed: true, payment_failed: true } : null),
             };

@@ -54,6 +54,24 @@ function normalizeSection(section) {
     return null;
 }
 
+const SECTION_LABEL_MAX = 80;
+/**
+ * Admin-typed section title, case preserved exactly as typed (only the
+ * outer whitespace is trimmed) so "Wi-Fi & TV" is not flattened to the
+ * machine key "wifi_tv". Returns undefined when not sent, null when
+ * cleared/blank, or { error } for an invalid value.
+ */
+function normalizeSectionLabel(value) {
+    if (value === undefined) return undefined;
+    if (value === null) return null;
+    if (typeof value !== 'string') return { error: 'Section title must be text.' };
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    if (trimmed.length > SECTION_LABEL_MAX) return { error: `Section title must be ${SECTION_LABEL_MAX} characters or less.` };
+    if (/[\u0000-\u001F\u007F]/.test(trimmed)) return { error: 'Section title contains invalid characters.' };
+    return trimmed;
+}
+
 /**
  * GET /dynamic-fields
  * Public: Get all active dynamic field definitions
@@ -124,7 +142,7 @@ const adminGetDynamicFields = async (req, res) => {
  */
 const createDynamicField = async (req, res) => {
     try {
-        const { name, label, type, options, required, placeholder, section, isActive } = req.body;
+        const { name, label, type, options, required, placeholder, section, sectionLabel, isActive } = req.body;
 
         if (!name || !label || !type) {
             return res.status(400).json({ success: false, message: 'Name, label, and type are required.' });
@@ -155,6 +173,8 @@ const createDynamicField = async (req, res) => {
         }
         const activeSection = normalizeSection(section);
         if (!activeSection) return res.status(400).json({success:false,message:"Choose a listing section (letters, numbers, underscores)."});
+        const activeSectionLabel = normalizeSectionLabel(sectionLabel);
+        if (activeSectionLabel && typeof activeSectionLabel === 'object') return res.status(400).json({success:false,message:activeSectionLabel.error});
 
         let parsedOptions = null;
         if (machineName===HIDDEN_STD_META_NAME) {
@@ -173,6 +193,8 @@ const createDynamicField = async (req, res) => {
                 required: Boolean(required),
                 placeholder: placeholder ? String(placeholder).trim() : null,
                 section: activeSection,
+                // Meta row is not a visible section; never carry a title.
+                sectionLabel: machineName === HIDDEN_STD_META_NAME ? null : (activeSectionLabel ?? null),
                 isActive: isActive !== false,
             },
         });
@@ -195,7 +217,7 @@ const createDynamicField = async (req, res) => {
 const updateDynamicField = async (req, res) => {
     try {
         const { id } = req.params;
-        const { label, type, options, required, placeholder, section, isActive } = req.body;
+        const { label, type, options, required, placeholder, section, sectionLabel, isActive } = req.body;
 
         const existing = await prisma.dynamicField.findUnique({ where: { id } });
         if (!existing) {
@@ -229,6 +251,14 @@ const updateDynamicField = async (req, res) => {
             const selected=normalizeSection(section);
             if (!selected) return res.status(400).json({success:false,message:"Choose a listing section (letters, numbers, underscores)."});
             updateData.section=selected;
+            // Moving to a different section without a new title must not keep
+            // the old section's title; clients derive it from the new key.
+            if (selected !== existing.section && sectionLabel === undefined) updateData.sectionLabel=null;
+        }
+        if (sectionLabel !== undefined) {
+            const nextLabel=normalizeSectionLabel(sectionLabel);
+            if (nextLabel && typeof nextLabel === 'object') return res.status(400).json({success:false,message:nextLabel.error});
+            updateData.sectionLabel = existing.name === HIDDEN_STD_META_NAME ? null : nextLabel;
         }
         if (isActive !== undefined) updateData.isActive = Boolean(isActive);
 
@@ -269,6 +299,8 @@ const deleteDynamicField = async (req, res) => {
 };
 
 module.exports = {
+    normalizeSection,
+    normalizeSectionLabel,
     getDynamicFields,
     getListingFormConfig,
     adminGetDynamicFields,
