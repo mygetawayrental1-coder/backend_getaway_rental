@@ -1,5 +1,6 @@
 const prisma = require('../../config/database');
 const { verifyCaptcha } = require('../captcha.controller');
+const { isValidEmail } = require('../../utils/emailValidation');
 
 exports.submit = async (req, res) => {
     try {
@@ -9,6 +10,9 @@ exports.submit = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Invalid or expired security code.' });
         }
 
+        if (email && !isValidEmail(email)) {
+            return res.status(400).json({ success: false, message: 'Please enter a valid email address.' });
+        }
         if (!name || !email || !subject || !message) {
             return res.status(400).json({
                 success: false,

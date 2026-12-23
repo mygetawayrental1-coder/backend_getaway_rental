@@ -9,6 +9,7 @@ const {
 const { calculateNights, getPagination, formatPaginatedResponse } = require('../utils/helpers');
 const icalService = require('../services/ical.service');
 const { verifyCaptcha } = require('./captcha.controller');
+const { isValidEmail } = require('../utils/emailValidation');
 
 // Create inquiry
 const createInquiry = async (req, res) => {
@@ -27,6 +28,9 @@ const createInquiry = async (req, res) => {
             captchaCode
         } = req.body;
 
+        if (!isValidEmail(email)) {
+            return res.status(400).json({ success: false, message: 'Please enter a valid email address.' });
+        }
         if (!(await verifyCaptcha(captchaId, captchaCode))) {
             console.warn(`[Inquiry] Captcha verification failed for ID: ${captchaId}`);
             return res.status(400).json({

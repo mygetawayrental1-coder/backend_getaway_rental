@@ -3,6 +3,7 @@ const prisma = require('../config/database');
 const entitlement=require('../services/propertyEntitlements.service');
 const { getPagination, formatPaginatedResponse, parseJsonField } = require('../utils/helpers');
 const { verifyCaptcha } = require('./captcha.controller');
+const { isValidEmail } = require('../utils/emailValidation');
 const { createTypedNotification, NOTIFICATION_TYPES } = require('../services/notification.service');
 const { sendPaymentPendingEmail, sendBookingRequestNotification, sendBookingRequestConfirmationToGuest } = require('../services/email.service');
 const icalService = require('../services/ical.service');
@@ -250,6 +251,9 @@ const createBooking = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Invalid or expired security code.' });
         }
 
+        if (guestEmail && !isValidEmail(guestEmail)) {
+            return res.status(400).json({ success: false, message: 'Please enter a valid email address.' });
+        }
         if (!propertyId || !guestName || !guestEmail || !checkin || !checkout) {
             return res.status(400).json({
                 success: false,

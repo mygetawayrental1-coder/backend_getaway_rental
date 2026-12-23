@@ -3,10 +3,11 @@ const rateLimit = require('express-rate-limit');
 /**
  * Build a rate limiter with a consistent JSON error shape.
  */
-function makeLimiter({ windowMs, max, message, skip }) {
+function makeLimiter({ windowMs, max, message, skip, keyGenerator }) {
     return rateLimit({
         windowMs,
         max,
+        ...(keyGenerator ? { keyGenerator, validate: { keyGeneratorIpFallback: false } } : {}),
         standardHeaders: true,  // Return rate limit info in `RateLimit-*` headers
         legacyHeaders: false,   // Disable `X-RateLimit-*` headers
         skip,
@@ -101,11 +102,36 @@ const paymentLimiter = makeLimiter({
     message: 'Too many payment requests. Please wait before trying again.',
 });
 
+/**
+ * Per-email limiter for guest submit/message endpoints.
+ * Complements the per-IP limiters: one email address cannot flood
+ * owners even from rotating IPs. Requests without an email field
+ * are left to the per-IP limiters.
+ */
+const GUEST_EMAIL_FIELDS = ['email', 'guestEmail', 'senderEmail', 'authorEmail'];
+function guestEmailKey(req) {
+    const body = req.body || {};
+    for (const field of GUEST_EMAIL_FIELDS) {
+        const value = body[field];
+        if (typeof value === 'string' && value.trim()) {
+            return `email:${value.trim().toLowerCase()}`;
+        }
+    }
+    return null;
+}
+const guestEmailLimiter = makeLimiter({
+    windowMs: 15 * 60 * 1000,
+    max: 10,
+    skip: (req) => !guestEmailKey(req),
+    keyGenerator: guestEmailKey,
+    message: 'Too many submissions for this email address. Please wait before trying again.',
+});
+
 module.exports = {
     globalLimiter,
     authLimiter,
     bookingLimiter,
     uploadLimiter,
     guestRequestLimiter,
-    paymentLimiter,publicReadLimiter,publicFormLimiter,captchaLimiter,
+    paymentLimiter,publicReadLimiter,publicFormLimiter,captchaLimiter,guestEmailLimiter,
 };

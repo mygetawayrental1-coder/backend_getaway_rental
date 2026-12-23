@@ -4,6 +4,8 @@ const {isConversationGuest,existingConversationWhere,bookingLinkAllowed,senderEm
 const { getPagination, formatPaginatedResponse, stringifyJsonField, parseJsonField } = require('../utils/helpers');
 const { createTypedNotification, NOTIFICATION_TYPES } = require('../services/notification.service');
 const { sendGuestMessageNotification } = require('../services/email.service');
+const { verifyCaptcha } = require('./captcha.controller');
+const { isValidEmail } = require('../utils/emailValidation');
 
 async function resolveProperty(propertyId) {
     return prisma.property.findFirst({
@@ -70,7 +72,7 @@ async function loadConversation(conversationId) {
  */
 const getOrCreateConversation = async (req, res) => {
     try {
-        const { propertyId, bookingId, message, senderName, senderEmail } = req.body;
+        const { propertyId, bookingId, message, senderName, senderEmail, captchaId, captchaCode } = req.body;
 
         if (!propertyId || !message || !String(message).trim()) {
             return res.status(400).json({
@@ -98,6 +100,22 @@ const getOrCreateConversation = async (req, res) => {
             return res.status(400).json({
                 success: false,
                 message: 'senderName is required when not signed in.',
+            });
+        }
+
+        if (!guestId && !isValidEmail(guestEmailNorm)) {
+            return res.status(400).json({
+                success: false,
+                message: 'Please enter a valid email address.',
+            });
+        }
+
+        // Guests without an account must pass captcha; signed-in
+        // owners/users are already authenticated, so no captcha for them.
+        if (!req.user && !(await verifyCaptcha(captchaId, captchaCode))) {
+            return res.status(400).json({
+                success: false,
+                message: 'Invalid or expired security code.',
             });
         }
 
