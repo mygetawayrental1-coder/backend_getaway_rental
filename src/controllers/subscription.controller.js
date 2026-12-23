@@ -321,7 +321,8 @@ const previewPlanChange = async (req,res) => {
 const adminAssignSubscription = async (req, res) => {
     try {
         const { userId } = req.params;
-        const { planId, isCustom, customName, customMaxProperties, reason, expectedSubscriptionId, durationDays, endDate, confirmLifetime } = req.body;
+        const { planId, isCustom, customName, customMaxProperties, customPrice, reason, expectedSubscriptionId, durationDays, endDate, confirmLifetime } = req.body;
+        if(customPrice!==undefined&&(typeof customPrice!=='number'||!Number.isFinite(customPrice)||customPrice<0))return res.status(400).json({success:false,message:'Custom price must be zero or more.'});
         let cleanReason;
         try{cleanReason=adminSub.requireReason(reason);}catch(e){return res.status(e.status||400).json({success:false,message:e.message});}
         if(isCustom===true)validatePlan({name:customName||'Custom manual plan',price:0,duration:'Custom',maxProperties:customMaxProperties??1},null,{manualCustom:true});
@@ -337,7 +338,7 @@ const adminAssignSubscription = async (req, res) => {
             if(expectedSubscriptionId!==undefined&&(current?.id??null)!==expectedSubscriptionId)throw Object.assign(Error('Subscription changed. Refresh before assigning.'),{status:409});
             if(current&&(current.payment||['PREPAID','RECURRING'].includes(current.billingModel)))throw Object.assign(Error('Resolve the existing paid subscription before assigning a manual plan. Use subscription manage actions for paid plans.'),{status:409});
             const plan = isCustom ? await tx.subscriptionPlan.create({ data: {
-                name: (customName||'Custom manual plan').trim(), price: 0, duration: 'Custom',
+                name: (customName||'Custom manual plan').trim(), price: customPrice??0, duration: 'Custom',
                 maxProperties: Math.max(1, parseInt(customMaxProperties, 10) || 1),
                 features: JSON.stringify(['Custom manual limits']), status: 'Inactive'
             } }) : await tx.subscriptionPlan.findUnique({ where: { id: planId || '' } });
