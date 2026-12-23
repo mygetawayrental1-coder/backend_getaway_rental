@@ -293,13 +293,7 @@ async function getEndUserStats(user) {
         OR: [{ guestClerkId: user.id }, { guestEmail: user.email }],
     };
 
-    const [bookingCounts, wishlistCount, unreadNotifications] = await Promise.all([
-        countBookingsByStatus(bookingWhere),
-        prisma.wishlist.count({ where: { userId: user.id } }),
-        prisma.notification.count({
-            where: { userId: user.id, isRead: false },
-        }),
-    ]);
+    const bookingCounts = await countBookingsByStatus(bookingWhere);
 
     return {
         bookings: {
@@ -309,12 +303,6 @@ async function getEndUserStats(user) {
             ongoing: bookingCounts.ongoing,
             completed: bookingCounts.completed,
             cancelled: bookingCounts.cancelled,
-        },
-        wishlist: {
-            count: wishlistCount,
-        },
-        notifications: {
-            unreadCount: unreadNotifications,
         },
     };
 }

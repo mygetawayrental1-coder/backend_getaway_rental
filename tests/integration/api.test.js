@@ -183,7 +183,7 @@ describe('Protected routes — 401 without Bearer token', () => {
         ['GET','/messages/conversations'],['GET','/support/tickets'],['GET','/payouts/history'],
         ['GET','/properties/mine'],['GET','/dynamic-fields/admin'],['GET','/api/web/contact/messages'],
         ['GET','/api/web/blog/admin/all'],['GET','/api/web/page-heroes/admin/all'],['GET','/api/web/locations/admin/all'],
-        ['GET','/site-settings'],['GET','/coupons'],['DELETE','/uploads/test-key'],['GET','/api/web/wishlist'],
+        ['GET','/site-settings'],['GET','/coupons'],['DELETE','/uploads/test-key'],
     ];
 
     test.each(protectedRoutes)('%s %s returns 401', async (method, route) => {

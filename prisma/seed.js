@@ -972,30 +972,7 @@ async function main() {
     }
 
     // ============================================
-    // 11. WISHLIST
-    // ============================================
-    console.log('\n--- Seeding wishlists ---');
-
-    const existingWishlist = await prisma.wishlist.count();
-    if (existingWishlist === 0) {
-        const wishlistPairs = [
-            [endUsers[0].id, createdProperties[0].id],
-            [endUsers[0].id, createdProperties[1].id],
-            [endUsers[0].id, createdProperties[6].id],
-            [endUsers[1].id, createdProperties[2].id],
-            [endUsers[2].id, createdProperties[3].id],
-            [endUsers[2].id, createdProperties[9].id],
-        ];
-        for (const [userId, propertyId] of wishlistPairs) {
-            await prisma.wishlist.create({ data: { userId, propertyId } });
-        }
-        console.log('Created wishlist entries:', wishlistPairs.length);
-    } else {
-        console.log('Skipped wishlist (already seeded)');
-    }
-
-    // ============================================
-    // 12. NOTIFICATIONS
+    // 11. NOTIFICATIONS
     // ============================================
     console.log('\n--- Seeding notifications ---');
 
@@ -1061,7 +1038,7 @@ async function main() {
     console.log('  - 1 admin, 4 owners, 5 end users');
     console.log('  - 4 subscription plans + coupons (WELCOME10, PRO20)');
     console.log('  - 22 properties (galleries extended to 6 photos on active listings)');
-    console.log('  - 8 inquiries, reviews, bookings, wishlist, notifications (on fresh DB)');
+    console.log('  - 8 inquiries, reviews, bookings, notifications (on fresh DB)');
     console.log('  - 9 locations, 9 blog posts');
     console.log('  - 8 page hero configs');
 }
