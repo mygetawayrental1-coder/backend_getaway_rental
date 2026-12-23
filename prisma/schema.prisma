@@ -523,6 +523,7 @@ model UserSubscription {
   billingIntent String?
   billingReplacesId String?
   billingCreditMinor Int?
+  billingCreditLossMinor Int @default(0)
   billingCancelAt DateTime?
   billingNextPlanId String?
   billingEndedReason String?
@@ -582,7 +583,8 @@ model Payment {
   paypalPaymentId String?
   amount          Float
   currency        String  @default("USD")
-  status          String  @default("created") // created | paid | failed | refunded
+  status          String  @default("created") // created | paid | failed | refunded | reversed
+  retainedMinor Int? // Gross funds retained after confirmed financial adjustments; original amount remains immutable.
   type            String  // subscription | booking
 
   createdAt DateTime @default(now())
@@ -1079,6 +1081,9 @@ model PayPalWebhookEvent {
   recurringSaleId String?
   processedAt DateTime?
   nextAttemptAt DateTime @default(now())
+  attempts Int @default(0)
+  lastErrorCode String?
+  reviewTargets String[] @default([])
   createdAt DateTime @default(now())
   @@index([mode, processedAt, nextAttemptAt])
   @@index([processedAt, createdAt])
@@ -1118,9 +1123,32 @@ model RecurringSale {
   agreementId String
   agreement RecurringAgreement @relation(fields:[agreementId],references:[id],onDelete:Restrict)
   amountMinor Int
+  retainedMinor Int?
+  reviewedStatus String?
   status String
   paidAt DateTime
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
   @@index([agreementId,paidAt])
+}
+
+// Append-only merchant reconciliation evidence; IDs are retained even if accounts are later archived.
+model PaymentReconciliation {
+  id String @id @default(cuid())
+  target String
+  userId String
+  adminId String
+  mode String
+  providerReference String
+  providerStatus String
+  previousRetainedMinor Int
+  retainedMinor Int
+  creditLossMinor Int @default(0)
+  reason String
+  note String
+  eventIds String[] @default([])
+  creditAdjustments Json
+  createdAt DateTime @default(now())
+  @@index([target,createdAt])
+  @@index([userId,createdAt])
 }

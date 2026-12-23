@@ -12,7 +12,7 @@ jest.mock('../../src/config/paypal', () => ({
   isPayPalConfigured: () => true
 }));
 jest.mock('../../src/services/paypalOrders.service', () => ({
-  create: jest.fn(), get: jest.fn(), capture: jest.fn()
+  create: jest.fn(), get: jest.fn(), capture: jest.fn(),call:jest.fn()
 }));
 
 jest.mock('../../src/services/paypalSubscriptions.service',()=>({
@@ -34,6 +34,7 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
   let users = [], plans = [], coupons = [], orders;
   beforeEach(() => {
     users = []; plans = []; coupons = []; orders = new Map();
+    provider.call.mockReset();
     provider.create.mockReset().mockImplementation(async (body, key) => {
       const prior = [...orders.values()].find(o => o.key === key);
       if (prior) return structuredClone(prior);
@@ -56,6 +57,7 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
     });
   });
   afterEach(async () => {
+    await prisma.paymentReconciliation.deleteMany({where:{userId:{in:users}}});
     await prisma.payment.deleteMany({ where:{ userId:{ in:users } } });
     await prisma.userSubscription.deleteMany({ where:{ userId:{ in:users } } });
     await prisma.recurringSale.deleteMany({where:{agreement:{userId:{in:users}}}});
@@ -441,6 +443,51 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
       expect((await prisma.userSubscription.findUnique({where:{id:pending.id}}))).toMatchObject({status:'ACTIVE',billingPaidMinor:20000,billingCreditMinor:q.creditMinor});
       expect(await prisma.userSubscription.count({where:{userId:u.id,status:'ACTIVE'}})).toBe(1);
     });
+    test('refunding the source invalidates an approved but uncaptured upgrade; the buyer can safely cancel it and re-quote',async()=>{
+      const u=await user(),actor=await user(),low=await plan(100),hi=await plan(200);
+      await prisma.user.update({where:{id:actor.id},data:{role:'ADMIN'}});
+      await prisma.subscriptionPlan.update({where:{id:hi.id},data:{maxProperties:2}});
+      const prior=await pay(u,low),q=await quote(u,hi);
+      const pending=await engine.startCheckout(u.id,{planId:hi.id,...changeArgs(q)});
+      const replacement=await engine.createOrder(u.id,pending.id,{});
+      orders.get(replacement.orderId).status='APPROVED';
+      const original=await prisma.payment.findUnique({where:{subscriptionId:prior.id}});
+      orders.get(original.paypalOrderId).purchase_units[0].payments.captures[0].status='PARTIALLY_REFUNDED';
+      await engine.reconcileRefund(original.paypalOrderId,'PAYMENT.CAPTURE.REFUNDED');
+      const financial=require('../../src/services/financialReconciliation.service');
+      await financial.resolve(actor.id,'checkout',prior.id,{expectedReason:'PAYMENT_PARTIALLY_REFUNDED',retainedMinor:7500,confirmedMerchantHistory:true,note:'Confirmed partial refund in the merchant transaction ledger.'});
+      const saved=await engine.currentCheckout(u.id);
+      expect(engine.checkoutResponse(saved)).toMatchObject({id:pending.id,quoteInvalidated:true,canResume:false,canCancel:true});
+      expect(saved.billingCreditLossMinor).toBe(Math.min(q.creditMinor,2500));
+      await expect(engine.finalize(replacement.orderId,u.id,'OWNER')).rejects.toMatchObject({providerCode:'SAVED_QUOTE_INVALIDATED'});
+      expect(provider.capture).toHaveBeenCalledTimes(1);
+      await engine.cancelCheckout(u.id,pending.id);
+      expect((await prisma.userSubscription.findUnique({where:{id:prior.id}}))).toMatchObject({status:'ACTIVE',billingPaidMinor:7500});
+      expect((await prisma.userSubscription.findUnique({where:{id:pending.id}})).status).toBe('CANCELLED');
+      const next=await quote(u,hi);
+      expect(next.creditMinor).toBeLessThan(q.creditMinor);
+      expect(next.amountMinor).toBeGreaterThan(q.amountMinor);
+    });
+    test('repeated source refunds never impair more than the actual credit used by the successor',async()=>{
+      const u=await user(),actor=await user(),low=await plan(100),hi=await plan(200);
+      await prisma.user.update({where:{id:actor.id},data:{role:'ADMIN'}});
+      await prisma.subscriptionPlan.update({where:{id:hi.id},data:{maxProperties:2}});
+      const prior=await pay(u,low);
+      await prisma.userSubscription.update({where:{id:prior.id},data:{startDate:new Date(Date.now()-20*86400000),endDate:new Date(Date.now()+10*86400000)}});
+      const q=await quote(u,hi),replacement=await pay(u,hi,changeArgs(q));
+      expect(q.creditMinor).toBeGreaterThan(0);expect(q.creditMinor).toBeLessThan(5000);
+      const original=await prisma.payment.findUnique({where:{subscriptionId:prior.id}});
+      const capture=orders.get(original.paypalOrderId).purchase_units[0].payments.captures[0];
+      const financial=require('../../src/services/financialReconciliation.service');
+      capture.status='PARTIALLY_REFUNDED';await engine.reconcileRefund(original.paypalOrderId,'PAYMENT.CAPTURE.REFUNDED');
+      await financial.resolve(actor.id,'checkout',prior.id,{expectedReason:'PAYMENT_PARTIALLY_REFUNDED',retainedMinor:5000,confirmedMerchantHistory:true,note:'Confirmed the first partial refund in the merchant ledger.'});
+      const first=await prisma.userSubscription.findUnique({where:{id:replacement.id}});
+      expect(first).toMatchObject({billingCreditLossMinor:q.creditMinor,billingPaidMinor:20000-q.creditMinor,status:'ACTIVE'});
+      capture.status='REFUNDED';await engine.reconcileRefund(original.paypalOrderId,'PAYMENT.CAPTURE.REFUNDED');
+      await financial.resolve(actor.id,'checkout',prior.id,{expectedReason:'REFUNDED_REPLACEMENT_CREDIT',retainedMinor:0,confirmedMerchantHistory:true,note:'Confirmed the final full refund in the merchant ledger.'});
+      expect(await prisma.userSubscription.findUnique({where:{id:replacement.id}})).toMatchObject({billingCreditLossMinor:q.creditMinor,billingPaidMinor:first.billingPaidMinor,status:'ACTIVE'});
+      expect(await prisma.paymentReconciliation.count({where:{userId:u.id}})).toBe(2);
+    });
     test('cancel abandoned upgrade preserves current plan and stale quotes cannot charge',async()=>{
       const u=await user(),low=await plan(100),hi=await plan(200);
       const prior=await pay(u,low),q=await quote(u,hi);
@@ -586,6 +633,23 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
       sales[0].status='COMPLETED';await service.verify(u.id,a.id);
       expect(await prisma.userSubscription.count({where:{userId:u.id,status:'ACTIVE'}})).toBe(0);
     });
+    test('recurring partial refund is reconciled only after confirmed stop, and repeated scans do not reopen it',async()=>{
+      const {u,p,args}=await fixture(),a=await service.start(u.id,args);
+      const actor=await user();await prisma.user.update({where:{id:actor.id},data:{role:'ADMIN'}});
+      remote.status='ACTIVE';sales=[sale()];await service.verify(u.id,a.id);
+      sales[0].status='PARTIALLY_REFUNDED';await service.verify(u.id,a.id);
+      const reconcile=require('../../src/services/financialReconciliation.service');
+      const body={expectedReason:'RECURRING_PAYMENT_REVERSED',retainedMinor:7000,confirmedMerchantHistory:true,note:'Verified settled recurring partial refund in merchant activity.'};
+      await expect(reconcile.resolve(actor.id,'sale',sales[0].id,body)).rejects.toMatchObject({status:409});
+      expect((await service.cancel(u.id,a.id)).status).toBe('CANCELLED');
+      const result=await reconcile.resolve(actor.id,'sale',sales[0].id,body);
+      expect(result).toMatchObject({retainedMinor:7000,creditLossMinor:3000});
+      expect(await prisma.userSubscription.findUnique({where:{recurringSaleId:sales[0].id}})).toMatchObject({status:'ACTIVE',billingPaidMinor:7000,autoRenew:false});
+      await service.verify(u.id,a.id);
+      expect(await service.currentAgreement(u.id)).toBeNull();
+      expect(await prisma.recurringSale.findUnique({where:{id:sales[0].id}})).toMatchObject({retainedMinor:7000,reviewedStatus:'PARTIALLY_REFUNDED'});
+      expect(await prisma.paymentReconciliation.count({where:{userId:u.id}})).toBe(1);
+    });
     test('disabled recurring creation and existing paid account are protected',async()=>{
       const {u,p,args}=await fixture();
       process.env.V21_RECURRING_BILLING_ENABLED='false';
@@ -704,6 +768,164 @@ suite('checkout engine with PostgreSQL and simulated PayPal', () => {
       expect((await auth(request(app).patch('/bookings/'+booking.id+'/complete'),u.id)).status).toBe(200);
       expect((await prisma.booking.findUnique({where:{id:booking.id}})).status).toBe('COMPLETED');
     });
+  });
+
+  describe('Section 3 payment reliability',()=>{
+    const inbox=require('../../src/services/paymentEventInbox.service');
+    let eventIds=[],previousFlag;
+    beforeEach(()=>{eventIds=[];previousFlag=process.env.PAYMENT_RECOVERY_ENABLED;process.env.PAYMENT_RECOVERY_ENABLED='true'});
+    afterEach(async()=>{await prisma.payPalWebhookEvent.deleteMany({where:{id:{in:eventIds}}});if(previousFlag===undefined)delete process.env.PAYMENT_RECOVERY_ENABLED;else process.env.PAYMENT_RECOVERY_ENABLED=previousFlag});
+    async function event(type,resource){
+      const id='WH-'+randomUUID();eventIds.push(id);
+      await inbox.ingest({id,event_type:type,resource});
+      return prisma.payPalWebhookEvent.findUnique({where:{id}});
+    }
+    async function paid(){
+      const result=await checkout();
+      orders.get(result.order.orderId).status='APPROVED';
+      await engine.finalize(result.order.orderId,result.u.id,'END_USER');
+      return result;
+    }
+    test('same saved checkout cannot silently change the buyer-confirmed amount',async()=>{
+      const {u,p,sub}=await checkout();
+      await prisma.subscriptionPlan.update({where:{id:p.id},data:{price:120}});
+      await expect(engine.startCheckout(u.id,{planId:p.id,expectedAmountMinor:12000})).rejects.toMatchObject({providerCode:'SAVED_QUOTE_CHANGED'});
+      expect((await engine.startCheckout(u.id,{planId:p.id,expectedAmountMinor:10000})).id).toBe(sub.id);
+      expect(provider.create).toHaveBeenCalledTimes(1);
+    });
+    test('full external refund revokes only its own entitlement and is idempotent',async()=>{
+      const {u,sub,order}=await paid();
+      const capture=orders.get(order.orderId).purchase_units[0].payments.captures[0];
+      capture.status='REFUNDED';
+      const e=await event('PAYMENT.CAPTURE.REFUNDED',{supplementary_data:{related_ids:{order_id:order.orderId}}});
+      const results=await Promise.all([inbox.processEvent(e),inbox.processEvent(e)]);
+      expect(results.filter(Boolean)).toHaveLength(1);
+      expect((await prisma.payment.findUnique({where:{paypalOrderId:order.orderId}})).status).toBe('refunded');
+      expect((await prisma.userSubscription.findUnique({where:{id:sub.id}})).status).toBe('CANCELLED');
+      expect((await prisma.user.findUnique({where:{id:u.id}})).role).toBe('END_USER');
+      expect((await prisma.payPalWebhookEvent.findUnique({where:{id:e.id}})).attempts).toBe(1);
+      await expect(engine.finalize(order.orderId,u.id,'END_USER')).rejects.toMatchObject({providerCode:'PAYMENT_REFUNDED'});
+      expect(provider.capture).toHaveBeenCalledTimes(1);
+    });
+    test('partial refund preserves the paid record and creates a manual review',async()=>{
+      const {u,sub,order}=await paid();
+      orders.get(order.orderId).purchase_units[0].payments.captures[0].status='PARTIALLY_REFUNDED';
+      const e=await event('PAYMENT.CAPTURE.REFUNDED',{supplementary_data:{related_ids:{order_id:order.orderId}}});
+      expect(await inbox.processEvent(e)).toBe(true);
+      expect((await prisma.userSubscription.findUnique({where:{id:sub.id}})).checkoutReviewReason).toBe('PAYMENT_PARTIALLY_REFUNDED');
+      expect((await prisma.payment.findUnique({where:{paypalOrderId:order.orderId}})).status).toBe('paid');
+      expect((await engine.currentCheckout(u.id)).id).toBe(sub.id);
+    });
+    test('pending capture notification cannot initiate a charge',async()=>{
+      const {order}=await checkout();
+      orders.get(order.orderId).status='APPROVED';
+      const e=await event('PAYMENT.CAPTURE.PENDING',{supplementary_data:{related_ids:{order_id:order.orderId}}});
+      expect(await inbox.processEvent(e)).toBe(false);
+      expect(provider.capture).not.toHaveBeenCalled();
+      expect((await prisma.payPalWebhookEvent.findUnique({where:{id:e.id}})).lastErrorCode).toBe('PAYMENT_NOT_CONFIRMED');
+    });
+    test('historical settled notification is acknowledged without reactivating access',async()=>{
+      const {sub,order}=await paid();
+      await prisma.userSubscription.update({where:{id:sub.id},data:{status:'CANCELLED'}});
+      const e=await event('CHECKOUT.ORDER.APPROVED',{id:order.orderId});
+      expect(await inbox.processEvent(e)).toBe(true);
+      expect((await prisma.userSubscription.findUnique({where:{id:sub.id}})).status).toBe('CANCELLED');
+      expect(provider.capture).toHaveBeenCalledTimes(1);
+    });
+    test('verified dispute is matched to the correct capture and remains visible for review without recapturing',async()=>{
+      const {u,sub,order}=await paid();
+      const capture=orders.get(order.orderId).purchase_units[0].payments.captures[0];
+      const id='PP-D-'+randomUUID();
+      provider.call.mockResolvedValueOnce({dispute_id:id,status:'OPEN',disputed_transactions:[{seller_transaction_id:capture.id}]});
+      const e=await event('CUSTOMER.DISPUTE.CREATED',{dispute_id:id});
+      expect(await inbox.processEvent(e)).toBe(false);
+      expect(provider.call).toHaveBeenCalledWith('/v1/customer/disputes/'+id);
+      expect((await prisma.payPalWebhookEvent.findUnique({where:{id:e.id}})).lastErrorCode).toBe('DISPUTE_REVIEW_REQUIRED');
+      expect((await prisma.userSubscription.findUnique({where:{id:sub.id}})).checkoutReviewReason).toBe('PAYMENT_DISPUTE_REVIEW');
+      await expect(engine.finalize(order.orderId,u.id,'OWNER')).rejects.toMatchObject({status:409});
+      expect(provider.capture).toHaveBeenCalledTimes(1);
+    });
+    test('event replay with changed identity is rejected and original row retained',async()=>{
+      const {order}=await checkout();
+      const e=await event('CHECKOUT.ORDER.APPROVED',{id:order.orderId});
+      await expect(inbox.ingest({id:e.id,event_type:'PAYMENT.CAPTURE.REFUNDED',resource:{supplementary_data:{related_ids:{order_id:order.orderId}}}})).rejects.toMatchObject({status:409});
+      expect((await prisma.payPalWebhookEvent.findUnique({where:{id:e.id}})).eventType).toBe('CHECKOUT.ORDER.APPROVED');
+    });
+  });
+
+  describe('audited financial exception resolution',()=>{
+    const reconciliation=require('../../src/services/financialReconciliation.service');
+    const inbox=require('../../src/services/paymentEventInbox.service');
+    let ids=[],priorFlag;
+    beforeEach(()=>{ids=[];priorFlag=process.env.PAYMENT_RECOVERY_ENABLED;process.env.PAYMENT_RECOVERY_ENABLED='true'});
+    afterEach(async()=>{await prisma.payPalWebhookEvent.deleteMany({where:{id:{in:ids}}});if(priorFlag===undefined)delete process.env.PAYMENT_RECOVERY_ENABLED;else process.env.PAYMENT_RECOVERY_ENABLED=priorFlag});
+    async function admin(){const u=await user();return prisma.user.update({where:{id:u.id},data:{role:'ADMIN'}})}
+    async function paid(){const v=await checkout();orders.get(v.order.orderId).status='APPROVED';await engine.finalize(v.order.orderId,v.u.id,'END_USER');return v}
+    async function event(type,resource){const id='WH-'+randomUUID();ids.push(id);await inbox.ingest({id,event_type:type,resource});return prisma.payPalWebhookEvent.findUnique({where:{id}})}
+    const evidence=(expectedReason,retainedMinor)=>({expectedReason,retainedMinor,confirmedMerchantHistory:true,note:'Merchant transaction history checked for exact captured amount.'});
+    test('partial refund is audited, preserves entitlement and reduces available paid credit once',async()=>{
+      const {u,sub,order}=await paid(),actor=await admin();
+      await prisma.userSubscription.update({where:{id:sub.id},data:{billingModel:'PREPAID',billingInterval:'MONTH',billingPaidMinor:10000,endDate:new Date(Date.now()+20*86400000)}});
+      orders.get(order.orderId).purchase_units[0].payments.captures[0].status='PARTIALLY_REFUNDED';
+      const e=await event('PAYMENT.CAPTURE.REFUNDED',{supplementary_data:{related_ids:{order_id:order.orderId}}});
+      await inbox.processEvent(e);
+      const payload=evidence('PAYMENT_PARTIALLY_REFUNDED',7500);
+      await expect(reconciliation.resolve(u.id,'checkout',sub.id,payload)).rejects.toMatchObject({status:403});
+      await expect(reconciliation.resolve(actor.id,'checkout',sub.id,{...payload,retainedMinor:10001})).rejects.toMatchObject({status:400});
+      const result=await reconciliation.resolve(actor.id,'checkout',sub.id,payload);
+      expect(result).toMatchObject({adminId:actor.id,retainedMinor:7500,previousRetainedMinor:10000,eventIds:[e.id]});
+      expect(await prisma.userSubscription.findUnique({where:{id:sub.id}})).toMatchObject({status:'ACTIVE',billingPaidMinor:7500,checkoutReviewReason:null});
+      expect(await prisma.payment.findUnique({where:{paypalOrderId:order.orderId}})).toMatchObject({amount:100,status:'paid',retainedMinor:7500});
+      await expect(reconciliation.resolve(actor.id,'checkout',sub.id,payload)).rejects.toMatchObject({status:409});
+      expect(await prisma.paymentReconciliation.count({where:{userId:u.id}})).toBe(1);
+      expect((await engine.finalize(order.orderId,u.id,'OWNER')).status).toBe('paid');
+      expect(provider.capture).toHaveBeenCalledTimes(1);
+    });
+    test('open dispute cannot be cleared; resolved zero-retained dispute revokes only its term and replay cannot reactivate',async()=>{
+      const {u,sub,order}=await paid(),actor=await admin();
+      const capture=orders.get(order.orderId).purchase_units[0].payments.captures[0];
+      const id='PP-D-'+randomUUID(),remote={dispute_id:id,status:'OPEN',disputed_transactions:[{seller_transaction_id:capture.id}]};
+      provider.call.mockImplementation(async()=>structuredClone(remote));
+      const e=await event('CUSTOMER.DISPUTE.CREATED',{dispute_id:id});
+      await inbox.processEvent(e);
+      await expect(reconciliation.resolve(actor.id,'checkout',sub.id,evidence('PAYMENT_DISPUTE_REVIEW',0))).rejects.toMatchObject({status:409});
+      remote.status='RESOLVED';
+      await reconciliation.resolve(actor.id,'checkout',sub.id,evidence('PAYMENT_DISPUTE_REVIEW',0));
+      expect(await prisma.payment.findUnique({where:{paypalOrderId:order.orderId}})).toMatchObject({status:'reversed',retainedMinor:0});
+      expect(await prisma.userSubscription.findUnique({where:{id:sub.id}})).toMatchObject({status:'CANCELLED',checkoutReviewReason:null});
+      await prisma.payPalWebhookEvent.update({where:{id:e.id},data:{nextAttemptAt:new Date(Date.now()-1000)}});
+      expect(await inbox.processEvent(await prisma.payPalWebhookEvent.findUnique({where:{id:e.id}}))).toBe(true);
+      await expect(engine.finalize(order.orderId,u.id,'END_USER')).rejects.toMatchObject({providerCode:'PAYMENT_ALREADY_SETTLED'});
+      expect(provider.capture).toHaveBeenCalledTimes(1);
+    });
+    test('new distinct refund event reopens an already reconciled partial refund',async()=>{
+      const {sub,order}=await paid(),actor=await admin();
+      orders.get(order.orderId).purchase_units[0].payments.captures[0].status='PARTIALLY_REFUNDED';
+      const resource={supplementary_data:{related_ids:{order_id:order.orderId}}};
+      const first=await event('PAYMENT.CAPTURE.REFUNDED',resource);await inbox.processEvent(first);
+      await reconciliation.resolve(actor.id,'checkout',sub.id,evidence('PAYMENT_PARTIALLY_REFUNDED',8000));
+      const second=await event('PAYMENT.CAPTURE.REFUNDED',resource);await inbox.processEvent(second);
+      await expect(reconciliation.resolve(actor.id,'checkout',sub.id,evidence('PAYMENT_PARTIALLY_REFUNDED',9000))).rejects.toMatchObject({status:400});
+      await reconciliation.resolve(actor.id,'checkout',sub.id,evidence('PAYMENT_PARTIALLY_REFUNDED',6000));
+      expect(await prisma.payment.findUnique({where:{paypalOrderId:order.orderId}})).toMatchObject({retainedMinor:6000,amount:100});
+    });
+  });
+
+  test('native payment API preserves approved mobile deep-link scheme and rejects arbitrary redirects',async()=>{
+    const u=await user(),p=await plan();
+    const sub=await engine.startCheckout(u.id,{planId:p.id,expectedAmountMinor:10000});
+    const app=require('express')();app.use(require('express').json());app.use('/payments',require('../../src/routes/payment.routes'));
+    const auth=req=>req.set('Authorization','Bearer '+u.id);
+    const order=await auth(request(app).post('/payments/create-order')).send({subscriptionId:sub.id,returnUrl:'mgwr://payment/success',cancelUrl:'mgwr://payment/cancel'});
+    expect(order.status).toBe(200);expect(order.body.data).toMatchObject({orderId:expect.any(String),amount:100,currency:'USD',approvalUrl:expect.stringContaining('sandbox.paypal.com')});
+    expect(provider.create.mock.calls[0][0].application_context).toMatchObject({return_url:'mgwr://payment/success',cancel_url:'mgwr://payment/cancel'});
+    orders.get(order.body.data.orderId).status='APPROVED';
+    const verified=await auth(request(app).post('/payments/verify')).send({orderId:order.body.data.orderId});
+    expect(verified.status).toBe(200);expect(verified.body.data).toMatchObject({status:'paid',subscriptionId:sub.id});
+    const v=await user(),next=await engine.startCheckout(v.id,{planId:p.id});
+    await engine.createOrder(v.id,next.id,{returnUrl:'https://evil.test',cancelUrl:'mgwr://payment/other'});
+    expect(provider.create.mock.calls[1][0].application_context.return_url).toMatch(/^https:\/\/example\.test\/pricing\?/);
+    expect(provider.create.mock.calls[1][0].application_context.cancel_url).toMatch(/^https:\/\/example\.test\/pricing\?/);
   });
 
 });

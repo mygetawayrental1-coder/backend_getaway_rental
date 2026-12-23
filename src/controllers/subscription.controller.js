@@ -244,7 +244,7 @@ const subscribe = async (req, res) => {
         res.status(201).json({ success: true, message: sub.status === 'ACTIVE' ? 'Subscription activated.' : 'Checkout ready.',
             needsPayment: sub.status !== 'ACTIVE', amount, currency: sub.checkoutCurrency || 'USD', data: sub });
     } catch (err) {
-        res.status(err.status || (['P2034','P2002'].includes(err.code) ? 409 : 500)).json({ success: false, message: err.status ? err.message : 'Checkout temporarily unavailable. Please retry.' });
+        res.status(err.status || (['P2034','P2002'].includes(err.code) ? 409 : 500)).json({ success: false, message: err.status ? err.message : 'Checkout temporarily unavailable. Please retry.',...(err.providerCode?{code:err.providerCode}:{}) });
     }
 };
 
