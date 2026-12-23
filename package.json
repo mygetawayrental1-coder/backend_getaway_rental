@@ -4,7 +4,7 @@
   "description": "Backend API for MyGatewayRental - Property rental platform",
   "main": "server.js",
   "scripts": {
-    "start": "npx prisma migrate deploy && node server.js",
+    "start": "(npx prisma migrate deploy || (npx prisma migrate resolve --rolled-back 20261223000300_retest_regressions && npx prisma migrate deploy)) && node server.js",
     "dev": "nodemon server.js",
     "postinstall": "prisma generate",
     "db:push": "prisma db push",

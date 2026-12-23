@@ -1,5 +1,9 @@
 -- Retest regressions 2026-12-23 (test env): sort by displayed discounted price,
 -- repair future bookings wrongly ONGOING/COMPLETED, clamp negative pricing fees.
+-- Drop trigger first: Postgres refuses to alter the type of a column named
+-- in a trigger's UPDATE OF list ("cannot alter type of a column used in a
+-- trigger definition"). Recreated below.
+DROP TRIGGER IF EXISTS "Property_displayPrice_sync" ON "Property";
 ALTER TABLE "Property" ALTER COLUMN "displayPrice" TYPE DOUBLE PRECISION;
 
 CREATE OR REPLACE FUNCTION "property_display_price_sync"() RETURNS trigger AS $$
