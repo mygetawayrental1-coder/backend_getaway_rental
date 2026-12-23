@@ -14,6 +14,7 @@ const couponLimiter = rateLimit({
 });
 
 // Public routes
+router.get('/billing-config',subscriptionController.billingConfig);
 router.get('/plans', subscriptionController.getAllPlans);
 router.get('/plans/:id', subscriptionController.getPlanById);
 router.post('/validate-coupon', couponLimiter, optionalAuth, couponController.validateCoupon);
@@ -29,6 +30,15 @@ router.post('/', authenticate, requireRole(ROLES.END_USER, ROLES.OWNER, ROLES.AD
 router.post('/subscribe', authenticate, requireRole(ROLES.END_USER, ROLES.OWNER, ROLES.ADMIN), subscriptionController.subscribe);
 router.get('/my', authenticate, requireRole(ROLES.END_USER, ROLES.OWNER, ROLES.ADMIN), subscriptionController.getMySubscription);
 router.get('/my-subscription', authenticate, requireRole(ROLES.END_USER, ROLES.OWNER, ROLES.ADMIN), subscriptionController.getMySubscription);
+const recurring=require('../controllers/recurringBilling.controller');
+router.post('/recurring',authenticate,requireRole(ROLES.END_USER,ROLES.OWNER),recurring.start);
+router.get('/recurring/current',authenticate,requireRole(ROLES.END_USER,ROLES.OWNER),recurring.current);
+router.post('/recurring/:id/verify',authenticate,requireRole(ROLES.END_USER,ROLES.OWNER),recurring.verify);
+router.post('/recurring/:id/cancel',authenticate,requireRole(ROLES.END_USER,ROLES.OWNER),recurring.cancel);
+router.get('/billing', authenticate, requireRole(ROLES.END_USER,ROLES.OWNER),subscriptionController.billingOverview);
+router.post('/schedule-change', authenticate, requireRole(ROLES.OWNER),subscriptionController.scheduleDowngrade);
+router.post('/clear-schedule', authenticate, requireRole(ROLES.OWNER),subscriptionController.clearSchedule);
+router.post('/change-preview', authenticate, requireRole(ROLES.OWNER), subscriptionController.previewPlanChange);
 router.post('/cancel', authenticate, requireRole(ROLES.OWNER, ROLES.ADMIN), subscriptionController.cancelSubscription);
 
 module.exports = router;

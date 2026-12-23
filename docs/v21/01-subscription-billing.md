@@ -1,0 +1,15 @@
+# Section 1 — Subscription and billing lifecycle (draft PR)
+## Implemented backend paths
+- New prepaid monthly/yearly periods at verified activation, UTC calendar arithmetic and explicit expiry.
+- Legacy lifetime and manually assigned subscriptions remain unchanged. Explicit consent required before replacing legacy benefits. No inferred historical credit.
+- Upgrade or immediate plan replacement: saved 15-minute quote, actual allocated paid value for credit, server-side plan version checks, serialized source-to-target transition after payment. Old access survives failed/abandoned checkout.
+- Prepaid downgrade: schedule a plan preference at paid-period end. The lower plan requires a newly approved payment after expiry; scheduling alone does not grant unpaid access. Users can clear the schedule. Manual renewal is available after expiry, not an advance charge.
+- Cancellation: scheduled at period end by default, explicit immediate cancellation with confirmation; historical plans require immediate-cancellation confirmation. Pending payments block cancellation until safely reconciled.
+- Expiry worker, date-based entitlement checks and idempotent seven-day in-app reminders.
+- Opt-in PayPal Subscriptions agreements: separate provider plan mapping, explicit price consent, immutable agreement identity, durable idempotency key, independent sale ledger, provider transaction verification, renewal reconciliation and cancellation. Approval without a completed sale never grants access. Failed payments do not extend terms. Existing agreements must be stopped before a manual plan change; no silent switching or recurring mandate reuse.
+- Recurring cancellation preserves already paid access. Unresolved sales keep the purchase lock. Provider webhooks are signature-verified through the existing inbox; transaction events remain retryable until provider history catches up.
+- Additive migrations, authenticated API routes, role reconciliation, existing account/payment record protection.
+## Configuration and release gates
+Both V21_PREPAID_BILLING_ENABLED and V21_RECURRING_BILLING_ENABLED default off. PAYPAL_RECURRING_PLAN_MAP is server-only JSON keyed by environment and local plan ID; configure matching PayPal regular monthly/yearly plans without trials, setup fees, outstanding auto-billing or taxes. Subscribe the correct PayPal app webhook to recurring subscription lifecycle and sale events. Do not enable until business rules, Section 2 listing/booking obligations, customer UX (including renewal consent and plan change consequences), and actual Sandbox recurring purchase, renewal, cancellation, refund and recovery tests are approved. No mobile client source has been reviewed. Historical records and current V2 deployed behavior remain unchanged.
+## Validation
+CI exercises actual PostgreSQL migrations, unit tests, HTTP integration and simulated PayPal. Real provider recurring events and browser/mobile flows are NOT certified. Recurring review resolution tooling, full reversal/chargeback lifecycle and customer UI belong to later sections. Automatic renewal is not silently enabled for anyone.

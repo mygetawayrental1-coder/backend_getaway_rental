@@ -3,6 +3,7 @@ const { getPayPalMode, getWebsiteBaseUrl, isPayPalConfigured } = require('../con
 const provider = require('./paypalOrders.service');
 const { error, minor, quoteMinor, requestId, buildOrderPayload, checkOrder } = require('./checkoutPolicy');
 const include = { plan: true, coupon: true, payment: true };
+const billing=require('./billingPeriod.service');
 const REVIEW = 'Payment needs review. Do not make another payment.';
 const now = () => new Date();
 const CHECKOUT_TTL_MS = 24 * 3600000;
@@ -36,20 +37,27 @@ async function locked(userId, fn) {
   }
 }
 
-async function startCheckout(userId, { planId, couponId, couponCode, code, expectedAmountMinor }) {
+async function startCheckout(userId, { planId, couponId, couponCode, code, expectedAmountMinor, billingAction, sourceSubscriptionId, acceptLegacyReplacement, expectedCreditMinor, quoteId }) {
   if (typeof planId !== 'string' || !planId) throw error(400, 'Select a plan.');
+  if(billingAction!==undefined&&!['REPLACE','RENEW'].includes(billingAction))throw error(400,'Unsupported billing action.');
+  if(billingAction&&!billing.enabled())throw error(503,'Subscription changes are not enabled yet.');
   const old = await currentCheckout(userId);
   if (old?.status === 'PENDING' && Date.now()-old.createdAt.getTime() >= CHECKOUT_TTL_MS) await expireCheckout(old.id, userId);
   return locked(userId, async tx => {
     const user = await tx.user.findUnique({ where: { id: userId } });
     if (!user?.isActive || user.role === 'ADMIN') throw error(403, 'Customer account required.');
+    await require('./recurringBilling.service').assertNoBlockingAgreement(tx,userId);
+    // Expire dated benefits before deciding whether a new purchase is allowed.
+    if (billing.enabled()) await require('./subscriptionLifecycle.service').expireInTransaction(tx,userId,now());
     const existing = await tx.userSubscription.findFirst({ where: { userId, status: 'ACTIVE' }, include });
-    if (existing) throw error(409, 'You already have an active subscription.');
+    const replacing=billing.enabled() && billingAction==='REPLACE';
+    if (existing && (!replacing || existing.id!==sourceSubscriptionId)) throw error(409, 'You already have an active subscription. Review a plan change first.');
+    if(replacing && !existing)throw error(409,'The original plan changed. Refresh pricing.');
     const pending = await tx.userSubscription.findFirst({ where: { userId, status: 'PENDING' }, include });
     const couponInput = String(couponCode || code || '').trim();
     if (pending) {
       if (pending.checkoutReviewReason) throw error(409, REVIEW);
-      if (pending.planId === planId && (couponId ? pending.couponId === couponId : couponInput ?
+      if (pending.planId === planId && (replacing ? pending.billingReplacesId===sourceSubscriptionId : !pending.billingReplacesId) && (couponId ? pending.couponId === couponId : couponInput ?
         pending.coupon?.code.toUpperCase() === couponInput.toUpperCase() : !pending.couponId)) return pending;
       throw error(409, 'Resume or safely cancel the existing checkout before changing plans.');
     }
@@ -66,15 +74,29 @@ async function startCheckout(userId, { planId, couponId, couponCode, code, expec
           (coupon.planId && coupon.planId !== planId) || (coupon.maxUses != null && coupon.usedCount >= coupon.maxUses))
         throw error(400, 'Coupon is not available for this plan.');
     }
-    const amount = quoteMinor(plan, coupon);
+    let change=null;
+    if(replacing){
+      if(coupon)throw error(400,'Coupons cannot be combined with plan-change credits.');
+      if(existing.billingCancelAt || existing.billingNextPlanId)throw error(409,'Clear the scheduled change before replacing this plan.');
+      change=billing.confirmQuote(existing,plan,quoteId,now());
+      if(change.action!=='REPLACE')throw error(409,'Schedule this downgrade for the end of the paid period.');
+      if(change.requiresLegacyConsent && acceptLegacyReplacement!==true)throw error(400,'Confirm replacement of your historical plan benefits.');
+      if(!Number.isInteger(expectedCreditMinor)||expectedCreditMinor!==change.creditMinor)throw error(409,'Your plan-change credit changed. Refresh the quote.');
+      if(!Number.isInteger(expectedAmountMinor))throw error(400,'Confirm the payable amount.');
+    }
+    const amount = change ? change.amountMinor : quoteMinor(plan, coupon);
+    const dated=billing.enabled();
+    const terms=dated ? billing.newTerms(plan,change?change.priceMinor:amount,now()) : null;
     if (expectedAmountMinor !== undefined && (!Number.isInteger(expectedAmountMinor) || expectedAmountMinor !== amount))
       throw error(409, 'The price has changed. Refresh pricing and confirm the updated amount.');
     if (amount && !isPayPalConfigured()) throw error(503, 'Payment service temporarily unavailable.');
     // Reserve coupon capacity before accepting payment. Release only after safe cancellation.
     if (coupon) await tx.coupon.update({ where: { id: coupon.id }, data: { usedCount: { increment: 1 } } });
+    if(replacing) await tx.userSubscription.update({where:{id:existing.id},data:{billingQuote:require('@prisma/client').Prisma.DbNull,...(!amount?{status:'CANCELLED',billingEndedReason:'REPLACED'}:{})}});
     const sub = await tx.userSubscription.create({ data: {
       userId, planId, couponId: coupon?.id, status: amount ? 'PENDING' : 'ACTIVE',
-      endDate: new Date('9999-12-31T00:00:00.000Z'),
+      endDate: dated ? terms.endDate : new Date('9999-12-31T00:00:00.000Z'),
+      ...(dated ? {billingIntent: replacing?'REPLACE':billingAction==='RENEW'?'RENEW':'PURCHASE',billingReplacesId:existing?.id||null,billingCreditMinor:change?.creditMinor||0,...(!amount?terms:{})} : {}),
       checkoutAmountMinor: amount, checkoutCurrency: 'USD', checkoutMode: getPayPalMode(),
       checkoutPlanSnapshot: { name: plan.name, duration: plan.duration, maxProperties: plan.maxProperties, priceUnit: plan.priceUnit },
       checkoutCouponReserved: !!coupon && !!amount, checkoutNextCheckAt: amount ? now() : null
@@ -87,6 +109,7 @@ async function startCheckout(userId, { planId, couponId, couponCode, code, expec
 function checkoutResponse(sub) {
   if (!sub) return null;
   return { id: sub.id, planId: sub.planId, planName: sub.checkoutPlanSnapshot?.name || sub.plan?.name, duration: sub.checkoutPlanSnapshot?.duration || sub.plan?.duration,
+    billingIntent:sub.billingIntent,billingReplacesId:sub.billingReplacesId,billingCreditMinor:sub.billingCreditMinor,
     couponCode: sub.coupon?.code || null, status: sub.status, amount: sub.checkoutAmountMinor == null ? sub.payment?.amount ?? null : sub.checkoutAmountMinor / 100,
     currency: sub.checkoutCurrency || sub.payment?.currency || 'USD', orderId: sub.payment?.paypalOrderId || null,
     paymentStatus: sub.payment?.status || null, reviewRequired: !!sub.checkoutReviewReason,
@@ -271,7 +294,10 @@ async function activate(sub, payment, capture) {
     if (!current || !current.payment || current.payment.id !== payment.id) throw error(409, REVIEW);
     const other = await tx.userSubscription.findFirst({ where: { userId: sub.userId, status: 'ACTIVE', id: { not: sub.id } } });
     if (current.payment.status === 'refunded') throw error(409, REVIEW);
-    if (!user?.isActive || user.role === 'ADMIN' || !['PENDING','ACTIVE'].includes(current.status) || other) {
+    const validReplacement=current.billingReplacesId && other?.id===current.billingReplacesId;
+    const previous=current.billingReplacesId ? await tx.userSubscription.findUnique({where:{id:current.billingReplacesId}}) : null;
+    const invalidReplacement=current.billingReplacesId && (!previous || previous.userId!==current.userId || !['ACTIVE','EXPIRED'].includes(previous.status) || (other&&!validReplacement));
+    if (!user?.isActive || user.role === 'ADMIN' || !['PENDING','ACTIVE'].includes(current.status) || (other&&!validReplacement) || (current.status==='PENDING'&&invalidReplacement)) {
       await tx.payment.update({ where: { id: payment.id }, data: { status: 'paid', paypalPaymentId: capture.id } });
       await tx.userSubscription.update({ where: { id: sub.id }, data: { checkoutReviewReason: 'CAPTURED_ENTITLEMENT_CONFLICT', checkoutNextCheckAt: null } });
       return null;
@@ -282,7 +308,9 @@ async function activate(sub, payment, capture) {
         const c = await tx.coupon.findUnique({ where: { id: current.couponId } });
         if (c && (c.maxUses == null || c.usedCount < c.maxUses)) await tx.coupon.update({ where: { id: c.id }, data: { usedCount: { increment: 1 } } });
       }
-      await tx.userSubscription.update({ where: { id: sub.id }, data: { status: 'ACTIVE', checkoutCouponReserved: false, checkoutReviewReason: null, checkoutNextCheckAt: null } });
+      const terms=current.billingIntent ? billing.newTerms({duration:current.checkoutPlanSnapshot?.duration}, current.checkoutAmountMinor+(current.billingCreditMinor||0),now()) : {};
+      if(validReplacement)await tx.userSubscription.update({where:{id:other.id},data:{status:'CANCELLED',billingEndedReason:'REPLACED'}});
+      await tx.userSubscription.update({ where: { id: sub.id }, data: { ...terms,status: 'ACTIVE', checkoutCouponReserved: false, checkoutReviewReason: null, checkoutNextCheckAt: null } });
     }
     await tx.user.update({ where: { id: sub.userId }, data: { role: 'OWNER' } });
     return tx.payment.update({ where: { id: payment.id }, data: { status: 'paid', paypalPaymentId: capture.id }, include: { subscription: { include: { plan: true } } } });
@@ -297,8 +325,8 @@ async function finalize(orderId, actorUserId, actorRole) {
   const sub = payment.subscription;
   ensureMode(sub);
   if (payment.status === 'refunded') throw error(409, 'Payment refunded.');
-  if (payment.status === 'paid' && sub.status === 'ACTIVE' && !sub.checkoutReviewReason) return payment;
-  if (payment.status === 'paid' && sub.status === 'CANCELLED' && !sub.checkoutReviewReason) throw error(409, 'This historical subscription is no longer active.');
+  if (payment.status === 'paid' && billing.isCurrent(sub) && !sub.checkoutReviewReason) return payment;
+  if (payment.status === 'paid' && (['CANCELLED','EXPIRED'].includes(sub.status)||(sub.status==='ACTIVE'&&!billing.isCurrent(sub))) && !sub.checkoutReviewReason) throw Object.assign(error(409, 'This payment was already processed. Its original subscription is no longer active.'),{providerCode:'PAYMENT_ALREADY_SETTLED'});
   let order = await readSavedOrder(sub, payment);
   let state;
   try { state = checkOrder(order, sub, payment); }
@@ -320,7 +348,9 @@ async function finalize(orderId, actorUserId, actorRole) {
       const fresh = await tx.userSubscription.findUnique({ where: { id: sub.id }, include });
       const user = await tx.user.findUnique({ where: { id: sub.userId } });
       const other = await tx.userSubscription.findFirst({ where: { userId: sub.userId, status: 'ACTIVE' } });
-      if (!fresh || fresh.status !== 'PENDING' || fresh.checkoutReviewReason || !user?.isActive || user.role === 'ADMIN' || other)
+      const source=fresh?.billingReplacesId ? await tx.userSubscription.findUnique({where:{id:fresh.billingReplacesId}}):null;
+      const replacementValid=fresh?.billingReplacesId && source?.userId===sub.userId && ['ACTIVE','EXPIRED'].includes(source.status) && (!other || other.id===source.id);
+      if (!fresh || fresh.status !== 'PENDING' || fresh.checkoutReviewReason || !user?.isActive || user.role === 'ADMIN' || (other&&!replacementValid) || (fresh.billingReplacesId&&!replacementValid))
         throw error(409, REVIEW);
       if (fresh.checkoutCaptureStartedAt && Date.now() - fresh.checkoutCaptureStartedAt.getTime() >= 5 * 3600000) throw error(409, REVIEW);
       if (!fresh.checkoutCaptureStartedAt) await tx.userSubscription.update({ where: { id: sub.id }, data: { checkoutCaptureStartedAt: now() } });

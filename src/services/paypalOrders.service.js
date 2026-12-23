@@ -40,9 +40,11 @@ async function call(path, method = 'GET', body, requestId) {
       providerCode: missing ? 'PAYPAL_ORDER_NOT_FOUND' : denied ? 'PAYPAL_ACCESS_DENIED' : 'PAYPAL_REQUEST_UNAVAILABLE'
     });
   }
+  if(res.status===204)return null;
   return res.json();
 }
 module.exports = {
+  call,
   create: (body, key) => call('/v2/checkout/orders', 'POST', body, key),
   get: id => call('/v2/checkout/orders/' + encodeURIComponent(id)),
   capture: (id, key) => call('/v2/checkout/orders/' + encodeURIComponent(id) + '/capture', 'POST', {}, key)

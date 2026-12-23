@@ -1,9 +1,9 @@
 name: Payment V2 backend validation
 on:
   push:
-    branches: [feature/payment-reliability-v2]
+    branches: [feature/payment-reliability-v2, 'feature/v21-*']
   pull_request:
-    branches: [main]
+    branches: [main, feature/payment-reliability-v2, 'feature/v21-*']
 permissions:
   contents: read
 jobs:
