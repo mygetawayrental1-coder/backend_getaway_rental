@@ -112,8 +112,8 @@ model Property {
   // Pricing (stored in smallest unit, e.g. cents, or just float)
   minRate           Int  @default(0)
   nightlyRate       Int  @default(0)
-  /// Display/sort price maintained by DB trigger: minRate when >0, else nightlyRate.
-  displayPrice      Int  @default(0)
+  /// Display/sort price maintained by DB trigger: nightlyRate (fallback minRate) after discountPercent, matching listing cards.
+  displayPrice      Float  @default(0)
   weekendRate       Int  @default(0)
   weeklyRate        Int  @default(0)
   monthlyRate       Int  @default(0)

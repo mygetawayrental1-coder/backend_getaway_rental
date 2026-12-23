@@ -47,8 +47,10 @@ function normalizeSection(section) {
     if (!raw) return null;
     if (raw === 'pricing_standard') return 'pricing';
     if (raw === 'rules_standard') return 'rules';
-    // Known sections always win (Capacity must stay capacity).
     if (SECTIONS.includes(raw)) return raw;
+    // Admin-created custom sections (client changes listing form frequently):
+    // any safe key becomes a new section rendered on the listing form.
+    if (/^[a-z][a-z0-9_]{1,40}$/.test(raw)) return raw;
     return null;
 }
 
@@ -75,6 +77,7 @@ const getDynamicFields = async (req, res) => {
  * Standard ids match Admin Dynamic Fields (e.g. s14 nightly, s14b weekend toggle, s15 seasons).
  */
 const getListingFormConfig = async (req, res) => {
+    res.set('Cache-Control', 'no-store');
     try {
         const all = await prisma.dynamicField.findMany({
             orderBy: { createdAt: 'asc' },
@@ -151,7 +154,7 @@ const createDynamicField = async (req, res) => {
             });
         }
         const activeSection = normalizeSection(section);
-        if (!activeSection) return res.status(400).json({success:false,message:"Choose a supported listing section."});
+        if (!activeSection) return res.status(400).json({success:false,message:"Choose a listing section (letters, numbers, underscores)."});
 
         let parsedOptions = null;
         if (machineName===HIDDEN_STD_META_NAME) {
@@ -224,7 +227,7 @@ const updateDynamicField = async (req, res) => {
         if (placeholder !== undefined) updateData.placeholder = placeholder ? String(placeholder).trim() : null;
         if (section !== undefined) {
             const selected=normalizeSection(section);
-            if (!selected) return res.status(400).json({success:false,message:"Choose a supported listing section."});
+            if (!selected) return res.status(400).json({success:false,message:"Choose a listing section (letters, numbers, underscores)."});
             updateData.section=selected;
         }
         if (isActive !== undefined) updateData.isActive = Boolean(isActive);

@@ -98,6 +98,19 @@ function formatPayments(payments) {
     return payments.map(formatPayment);
 }
 
+// A stay cannot be ONGOING before check-in or COMPLETED before checkout.
+// Legacy rows written before the transition guards are shown at their true stage.
+function effectiveBookingStatus(booking, now = new Date()) {
+    const checkin = booking?.checkin ? new Date(booking.checkin).getTime() : NaN;
+    const checkout = booking?.checkout ? new Date(booking.checkout).getTime() : NaN;
+    const t = now.getTime();
+    if (booking?.status === 'ONGOING' && Number.isFinite(checkin) && checkin > t) return 'CONFIRMED';
+    if (booking?.status === 'COMPLETED' && Number.isFinite(checkout) && checkout > t) {
+        return Number.isFinite(checkin) && checkin > t ? 'CONFIRMED' : 'ONGOING';
+    }
+    return booking?.status;
+}
+
 function formatBookingRow(booking, { includeOwnerNotes = false } = {}) {
     const { property, payments, payment, ...rest } = booking;
     if (!includeOwnerNotes) {
@@ -112,6 +125,8 @@ function formatBookingRow(booking, { includeOwnerNotes = false } = {}) {
     const latestPayment = paymentList.length > 0 ? paymentList[paymentList.length - 1] : null;
     return {
         ...rest,
+        status: effectiveBookingStatus(booking),
+        storedStatus: booking.status,
         estimateBreakdown: rest.estimateBreakdown ?? null,
         estimateTotal: rest.estimatedTotal ?? rest.totalAmount,
         estimatedTotal: rest.estimatedTotal ?? rest.totalAmount,

@@ -55,9 +55,10 @@ describe('QA28 renewal and display price', () => {
     expect(billing.isCurrent(sub, now)).toBe(false);
     expect(billing.activeWhere(now).OR[1].billingModel.in).toContain('MANUAL');
   });
-  test('displayPrice is minRate when set, else nightlyRate', () => {
-    expect(publicProperty({ id: 'a', minRate: 80, nightlyRate: 120 }).displayPrice).toBe(80);
+  test('displayPrice is the discounted price shown on cards (retest bug 2)', () => {
+    expect(publicProperty({ id: 'a', minRate: 80, nightlyRate: 380, discountPercent: 10 }).displayPrice).toBe(342);
     expect(publicProperty({ id: 'b', minRate: 0, nightlyRate: 120 }).displayPrice).toBe(120);
+    expect(publicProperty({ id: 'c', minRate: 100, nightlyRate: 0, discountPercent: 20 }).displayPrice).toBe(80);
   });
 });
 

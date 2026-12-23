@@ -15,12 +15,20 @@ const stringifyJsonField = (field) => {
     return JSON.stringify(field);
 };
 
+// Price shown on listing cards: nightlyRate (fallback minRate) after discountPercent.
+// displayPrice column mirrors this via DB trigger; recompute here so stale rows sort/display correctly.
+const displayedPrice = (property) => {
+    const base = property?.nightlyRate > 0 ? property.nightlyRate : (property?.minRate || 0);
+    const discount = Math.min(100, Math.max(0, Number(property?.discountPercent) || 0));
+    return Math.round(base * (1 - discount / 100) * 100) / 100;
+};
+
 // Format property response (parse JSON fields)
 const formatPropertyResponse = (property) => {
     if (!property) return null;
     return {
         ...property,
-        displayPrice: property.displayPrice > 0 ? property.displayPrice : (property.minRate > 0 ? property.minRate : (property.nightlyRate || 0)),
+        displayPrice: displayedPrice(property),
         additionalCharges: parseJsonField(property.additionalCharges),
         amenities: parseJsonField(property.amenities),
         suitability: parseJsonField(property.suitability),
@@ -151,4 +159,5 @@ module.exports = {
     propertyWhereForCatalogLocation,
     getPagination,
     formatPaginatedResponse,
+    displayedPrice,
 };

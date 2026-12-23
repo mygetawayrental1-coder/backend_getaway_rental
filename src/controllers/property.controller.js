@@ -366,6 +366,15 @@ const createProperty = async (req, res) => {
             return res.status(400).json({ success: false, message: seasonalParsed.error });
         }
 
+        for (const [field, val] of Object.entries({guests,bedrooms,bathrooms,kitchens,minRate,nightlyRate,weekendRate,weeklyRate,monthlyRate,areaM2,minNights,maxNights})) {
+            if (val !== undefined && val !== null && val !== '' && (!Number.isFinite(Number(val)) || Number(val) < 0)) {
+                return res.status(400).json({ success: false, message: field + ' cannot be negative.' });
+            }
+        }
+        if (discountPercent !== undefined && discountPercent !== null && discountPercent !== '' && (!Number.isFinite(Number(discountPercent)) || Number(discountPercent) < 0 || Number(discountPercent) > 100)) {
+            return res.status(400).json({ success: false, message: 'Discount must be between 0 and 100%.' });
+        }
+
         // Removed captcha verification as route is protected by authentication
 
 
@@ -513,7 +522,7 @@ const createProperty = async (req, res) => {
 
         const write=async (tx) => {
                 const definitions=await tx.dynamicField.findMany({where:{isActive:true}});
-                const validatedCustom=require('../services/listingFields.service').validateValues(definitions,customFields,null);
+                const validatedCustom=require('../services/listingFields.service').validateValues(definitions,customFields,null,{requireAll:!isDraft});
 
                 if(!isDraft&&req.user.role!=='ADMIN'){
                     const access=await assertCanCreateListing(ownerId,tx);
@@ -947,6 +956,13 @@ const updateProperty = async (req, res) => {
         if (data.slug && data.slug !== property.slug) {
             data.slug = await ensureUniquePropertySlug(prisma, data.slug, property.id);
         }
+        for (const field of intFields) {
+            if (updateData[field] === undefined || updateData[field] === null || updateData[field] === '') continue;
+            const num = Number(updateData[field]);
+            if (!Number.isFinite(num) || num < 0 || (field === 'discountPercent' && num > 100)) {
+                return res.status(400).json({ success: false, message: field === 'discountPercent' ? 'Discount must be between 0 and 100%.' : field + ' cannot be negative.' });
+            }
+        }
         intFields.forEach(field => {
             if (updateData[field] !== undefined) data[field] = parseInt(updateData[field]) || 0;
         });
@@ -1020,7 +1036,7 @@ const updateProperty = async (req, res) => {
         if(updateData.customFields!==undefined){
             try{
                 const definitions=await prisma.dynamicField.findMany({where:{isActive:true}});
-                data.customFields=JSON.stringify(require('../services/listingFields.service').validateValues(definitions,updateData.customFields,property.customFields));
+                data.customFields=JSON.stringify(require('../services/listingFields.service').validateValues(definitions,updateData.customFields,property.customFields,{requireAll:resultingStatus!=='Draft'}));
             }catch(e){return res.status(e.status||500).json({success:false,message:e.status?e.message:'Could not validate listing fields.'});}
         }
         // Legacy clients may omit county; preserve a saved county unless its city changes.

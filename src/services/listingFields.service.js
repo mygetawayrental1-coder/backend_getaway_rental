@@ -34,7 +34,10 @@ function validateValues(definitions, incoming, previous, {requireAll=true}={}){
             result[def.name]=value;
         }else if(def.type==='number'){
             if(!['string','number'].includes(typeof value)||String(value).trim()===''||!Number.isFinite(Number(value)))invalid();
-            result[def.name]=Number(value);
+            const num=Number(value);
+            const isFee=def.section==='pricing'||/fee|charge|price|cost|housekeeping|cleaning/i.test(def.name+' '+def.label);
+            if(isFee&&num<0)throw Object.assign(new Error(def.label+' cannot be negative.'),{status:400});
+            result[def.name]=num;
         }else if(def.type==='select'){
             if(typeof value!=='string'||!optionsOf(def.options).includes(value))invalid();
             result[def.name]=value;
