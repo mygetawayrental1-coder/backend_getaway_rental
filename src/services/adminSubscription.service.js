@@ -62,6 +62,62 @@ async function planSubscriberCounts(db, planIds) {
   return counts;
 }
 
+const PLAN_PRICE_FIELDS = ['price', 'specialPrice', 'duration', 'priceUnit'];
+const PLAN_ENTITLEMENT_FIELDS = ['maxProperties', 'maxPhotos', 'maxCalendarSyncs', 'bookingManagement', 'supportType', 'personalWebsiteLink', 'socialMediaLinks', 'cityClassifiedListing', 'virtualTourLink', 'homepageFeaturedListing'];
+// Kabir decisions 2026-12-23: admin may edit a plan people are using, with
+// explicit confirmation. Listing/entitlement limits may be INCREASED anytime
+// (existing + new owners get the extra limit immediately) but must not be
+// DECREASED while active subscribers use the plan. Price/duration apply to
+// future purchases/renewals (saved checkout keeps its saved amount) and are
+// blocked while non-terminal recurring PayPal agreements exist (desync).
+const PLAN_LIMIT_FIELDS = ['maxProperties', 'maxPhotos', 'maxCalendarSyncs'];
+const PLAN_BOOLEAN_ENTITLEMENTS = ['bookingManagement', 'personalWebsiteLink', 'socialMediaLinks', 'cityClassifiedListing', 'virtualTourLink', 'homepageFeaturedListing'];
+const SUPPORT_RANK = { NONE: 0, EMAIL: 1, TICKET: 2 };
+function entitlementDecreases(previous = {}, next = {}) {
+  const decreases = [];
+  for (const field of PLAN_LIMIT_FIELDS) {
+    if (!(field in next)) continue;
+    const before = previous[field] == null ? Infinity : Number(previous[field]);
+    const after = next[field] == null ? Infinity : Number(next[field]);
+    if (after < before) decreases.push(field);
+  }
+  for (const field of PLAN_BOOLEAN_ENTITLEMENTS) {
+    if (field in next && previous[field] === true && next[field] !== true) decreases.push(field);
+  }
+  if ('supportType' in next && (SUPPORT_RANK[next.supportType] ?? 1) < (SUPPORT_RANK[previous.supportType] ?? 1))
+    decreases.push('supportType');
+  return decreases;
+}
+function assertPlanEditAllowed({ materialFields = [], previous = {}, next = {}, activeSubscriberCount = 0, pendingCount = 0, recurringCount = 0, confirmSubscriberImpact = false } = {}) {
+  const priceFields = materialFields.filter(f => PLAN_PRICE_FIELDS.includes(f));
+  const decreases = entitlementDecreases(previous, next);
+  if (decreases.length && (activeSubscriberCount > 0 || recurringCount > 0))
+    throw error(409, `Listing/entitlement limits cannot be decreased (${decreases.join(', ')}) while ${activeSubscriberCount} active subscriber(s) use this plan. You may increase limits anytime; decrease only when no active subscribers remain, or create a replacement plan for new owners.`);
+  if (recurringCount > 0 && priceFields.length)
+    throw error(409, `Price/duration cannot be changed while ${recurringCount} recurring PayPal agreement(s) use this plan, because PayPal would keep charging the old amount. Edit listing allowance/entitlements separately, or cancel automatic renewal for those owners first.`);
+  const affected = activeSubscriberCount + pendingCount + recurringCount;
+  if (materialFields.length && affected > 0 && confirmSubscriberImpact !== true)
+    throw error(409, `This plan has ${activeSubscriberCount} active subscriber(s)${pendingCount ? ` and ${pendingCount} pending checkout(s)` : ''}. Confirm the subscriber impact (confirmSubscriberImpact:true) to apply entitlement increases immediately and price changes to future purchases/renewals.`);
+  return { priceFields, entitlementFields: materialFields.filter(f => PLAN_ENTITLEMENT_FIELDS.includes(f)), decreases, affectedCount: activeSubscriberCount };
+}
+async function planAffectedOwners(db, planIds, limit = 50) {
+  const map = new Map(planIds.map(id => [id, []]));
+  if (!planIds.length) return map;
+  const rows = await db.userSubscription.findMany({
+    where: { planId: { in: planIds }, ...billing.activeWhere() },
+    select: { planId: true, userId: true, user: { select: { id: true, firstName: true, lastName: true, email: true } } },
+    orderBy: { createdAt: 'asc' },
+  });
+  const seen = new Set();
+  for (const row of rows) {
+    const key = row.planId + ':' + row.userId;
+    if (seen.has(key) || !map.has(row.planId) || map.get(row.planId).length >= limit) continue;
+    seen.add(key);
+    map.get(row.planId).push({ id: row.user.id, firstName: row.user.firstName, lastName: row.user.lastName, email: row.user.email });
+  }
+  return map;
+}
+
 const MANAGE_ACTIONS = ['cancel_period_end', 'cancel_immediate', 'expire', 'set_end_date'];
 // POST /subscriptions/admin/users/:userId/subscriptions/manage
 // Audited safe transitions for paid and manual subscriptions.
@@ -159,4 +215,4 @@ async function manageSubscription(admin, userId, body = {}) {
   });
 }
 
-module.exports = { requireReason, resolveAssignEnd, intervalForPlan, planSubscriberCounts, manageSubscription, MANAGE_ACTIONS };
+module.exports = { requireReason, resolveAssignEnd, intervalForPlan, planSubscriberCounts, planAffectedOwners, assertPlanEditAllowed, PLAN_PRICE_FIELDS, PLAN_ENTITLEMENT_FIELDS, entitlementDecreases, manageSubscription, MANAGE_ACTIONS };

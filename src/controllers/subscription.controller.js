@@ -76,7 +76,8 @@ const getAllPlans = async (req, res) => {
         });
 
         const counts = await adminSub.planSubscriberCounts(prisma, plans.map(p=>p.id));
-        const formattedPlans = plans.map((plan) => ({...serializePlanForApi(plan, parseJsonField), ...(counts.get(plan.id)||{subscriberCount:0,activeSubscriberCount:0}), entitlementWarning: planWarning(plan)}));
+        const affected = isAdmin ? await adminSub.planAffectedOwners(prisma, plans.map(p=>p.id)) : new Map();
+        const formattedPlans = plans.map((plan) => ({...serializePlanForApi(plan, parseJsonField), ...(counts.get(plan.id)||{subscriberCount:0,activeSubscriberCount:0}), ...(isAdmin?{affectedOwners:affected.get(plan.id)||[]}:{}), entitlementWarning: planWarning(plan)}));
 
         res.json({
             success: true,
@@ -108,9 +109,10 @@ const getPlanById = async (req, res) => {
         }
 
         const counts = await adminSub.planSubscriberCounts(prisma, [plan.id]);
+        const affected = req.user?.role === 'ADMIN' ? await adminSub.planAffectedOwners(prisma, [plan.id]) : new Map();
         res.json({
             success: true,
-            data: {...serializePlanForApi(plan, parseJsonField), ...(counts.get(plan.id)||{subscriberCount:0,activeSubscriberCount:0}), entitlementWarning: planWarning(plan)},
+            data: {...serializePlanForApi(plan, parseJsonField), ...(counts.get(plan.id)||{subscriberCount:0,activeSubscriberCount:0}), ...(req.user?.role==='ADMIN'?{affectedOwners:affected.get(plan.id)||[]}:{}), entitlementWarning: planWarning(plan)},
         });
     } catch (error) {
         console.error('Get plan by ID error:', error);
@@ -196,19 +198,24 @@ const updatePlan = async (req, res) => {
             const activeSubscribers=counts.get(id)?.activeSubscriberCount||0;
             const pending=await tx.userSubscription.count({where:{planId:id,status:'PENDING'}});
             const recurring=await tx.recurringAgreement.count({where:{planId:id,providerTerminalAt:null}});
-            if(material.length&&(activeSubscribers||pending||recurring))throw Object.assign(Error('This plan has existing subscribers. Material price/entitlement changes are blocked so existing subscribers keep their agreed terms until period end. Create a replacement plan instead.'),{status:409});
+            const confirmSubscriberImpact=req.body.confirmSubscriberImpact===true;
+            const guard=adminSub.assertPlanEditAllowed({materialFields:material,previous:fresh,next:updateData,activeSubscriberCount:activeSubscribers,pendingCount:pending,recurringCount:recurring,confirmSubscriberImpact});
+            const previous={}; for(const k of material)previous[k]=fresh[k];
             const next=await tx.subscriptionPlan.update({where:{id},data:updateData});
-            await audit.record(tx,req.user,'PLAN_UPDATED',id,{fields:Object.keys(updateData),materialFields:material,previousMaxProperties:fresh.maxProperties,maxProperties:next.maxProperties,previousStatus:fresh.status,status:next.status,subscriberCount:counts.get(id)?.subscriberCount||0,activeSubscriberCount:activeSubscribers,grandfatheredActiveSubscribers:activeSubscribers,grandfatherNote:activeSubscribers?'Existing subscribers keep this plan entitlements until their period end.':null,entitlementWarning:planWarning(next)});return {...next,...(counts.get(id)||{subscriberCount:0,activeSubscriberCount:0}),affectedCount:activeSubscribers,grandfatheredCount:activeSubscribers};
+            const nextValues={}; for(const k of material)nextValues[k]=next[k];
+            const affectedOwners=await adminSub.planAffectedOwners(tx,[id]);
+            await audit.record(tx,req.user,'PLAN_UPDATED',id,{fields:Object.keys(updateData),materialFields:material,priceFields:guard.priceFields,entitlementFields:guard.entitlementFields,previous,next:nextValues,previousMaxProperties:fresh.maxProperties,maxProperties:next.maxProperties,previousStatus:fresh.status,status:next.status,subscriberCount:counts.get(id)?.subscriberCount||0,activeSubscriberCount:activeSubscribers,pendingCount:pending,recurringCount:recurring,confirmSubscriberImpact,effectNote:material.length?'Entitlement increases apply to existing subscribers immediately; entitlement decreases are blocked while active subscribers use the plan; price/duration changes apply to future purchases and renewals, saved checkout keeps its saved amount. Existing listings are not auto-paused; new publishes are blocked while over the limit.':null,entitlementWarning:planWarning(next)});
+            return {...next,...(counts.get(id)||{subscriberCount:0,activeSubscriberCount:0}),affectedOwners:affectedOwners.get(id)||[],affectedCount:activeSubscribers,grandfatheredCount:0,pendingCount:pending,recurringCount:recurring};
         },{isolationLevel:'Serializable'});
 
-        const {subscriberCount,activeSubscriberCount,affectedCount,grandfatheredCount,...planRow}=plan;
+        const {subscriberCount,activeSubscriberCount,affectedCount,grandfatheredCount,affectedOwners,pendingCount,recurringCount,...planRow}=plan;
         res.json({
             success: true,
             message: planRow.status==='Inactive'&&existing.status==='Active'
               ? `Plan deactivated. ${affectedCount} active subscriber(s) keep their entitlements until their period end.`
               : 'Plan updated successfully.',
-            affectedCount, grandfatheredCount,
-            data: {...serializePlanForApi(planRow, parseJsonField), subscriberCount, activeSubscriberCount, affectedCount, grandfatheredCount, entitlementWarning: planWarning(planRow)},
+            affectedCount, grandfatheredCount, pendingCount, recurringCount,
+            data: {...serializePlanForApi(planRow, parseJsonField), subscriberCount, activeSubscriberCount, affectedCount, grandfatheredCount, affectedOwners, pendingCount, recurringCount, entitlementWarning: planWarning(planRow)},
         });
     } catch (error) {
         if(error.status)return res.status(error.status).json({success:false,message:error.message});

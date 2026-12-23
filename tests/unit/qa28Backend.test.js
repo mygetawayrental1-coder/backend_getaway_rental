@@ -1,4 +1,4 @@
-const { resolveAssignEnd, requireReason } = require('../../src/services/adminSubscription.service');
+const { resolveAssignEnd, requireReason, assertPlanEditAllowed } = require('../../src/services/adminSubscription.service');
 const { featureFlags } = require('../../src/services/featureFlags.service');
 const { validatePlan } = require('../../src/services/adminPlanValidation.service');
 const billing = require('../../src/services/billingPeriod.service');
@@ -58,5 +58,44 @@ describe('QA28 renewal and display price', () => {
   test('displayPrice is minRate when set, else nightlyRate', () => {
     expect(publicProperty({ id: 'a', minRate: 80, nightlyRate: 120 }).displayPrice).toBe(80);
     expect(publicProperty({ id: 'b', minRate: 0, nightlyRate: 120 }).displayPrice).toBe(120);
+  });
+});
+
+describe('QA28 plan edit while subscribers use plan (Kabir 2026-12-23)', () => {
+  test('increasing maxProperties with active subscribers allowed with confirm; decrease blocked even with confirm', () => {
+    expect(() => assertPlanEditAllowed({ materialFields: ['maxProperties'], previous: { maxProperties: 1 }, next: { maxProperties: 5 }, activeSubscriberCount: 3 }))
+      .toThrow(/confirmSubscriberImpact/);
+    expect(assertPlanEditAllowed({ materialFields: ['maxProperties'], previous: { maxProperties: 1 }, next: { maxProperties: 5 }, activeSubscriberCount: 3, confirmSubscriberImpact: true }))
+      .toMatchObject({ entitlementFields: ['maxProperties'], affectedCount: 3, decreases: [] });
+    expect(() => assertPlanEditAllowed({ materialFields: ['maxProperties'], previous: { maxProperties: 5 }, next: { maxProperties: 1 }, activeSubscriberCount: 3, confirmSubscriberImpact: true }))
+      .toThrow(/cannot be decreased/);
+  });
+  test('decreasing maxProperties allowed with no active subscribers', () => {
+    expect(assertPlanEditAllowed({ materialFields: ['maxProperties'], previous: { maxProperties: 5 }, next: { maxProperties: 1 } }).decreases)
+      .toEqual(['maxProperties']);
+  });
+  test('photo/calendar limit decreases and entitlement switch-off blocked with active subscribers; unlimited increase allowed', () => {
+    expect(() => assertPlanEditAllowed({ materialFields: ['maxPhotos'], previous: { maxPhotos: 20 }, next: { maxPhotos: 10 }, activeSubscriberCount: 1, confirmSubscriberImpact: true }))
+      .toThrow(/cannot be decreased/);
+    expect(() => assertPlanEditAllowed({ materialFields: ['maxCalendarSyncs'], previous: { maxCalendarSyncs: null }, next: { maxCalendarSyncs: 3 }, activeSubscriberCount: 1, confirmSubscriberImpact: true }))
+      .toThrow(/cannot be decreased/);
+    expect(() => assertPlanEditAllowed({ materialFields: ['homepageFeaturedListing'], previous: { homepageFeaturedListing: true }, next: { homepageFeaturedListing: false }, activeSubscriberCount: 1, confirmSubscriberImpact: true }))
+      .toThrow(/cannot be decreased/);
+    expect(assertPlanEditAllowed({ materialFields: ['maxPhotos'], previous: { maxPhotos: 20 }, next: { maxPhotos: null }, activeSubscriberCount: 1, confirmSubscriberImpact: true }).decreases)
+      .toEqual([]);
+  });
+  test('no subscribers: material edit needs no confirm', () => {
+    expect(assertPlanEditAllowed({ materialFields: ['maxProperties', 'price'] }).priceFields).toEqual(['price']);
+  });
+  test('price/duration blocked with recurring agreements even with confirm; entitlement-only allowed', () => {
+    expect(() => assertPlanEditAllowed({ materialFields: ['price'], activeSubscriberCount: 1, recurringCount: 1, confirmSubscriberImpact: true }))
+      .toThrow(/recurring PayPal/);
+    expect(() => assertPlanEditAllowed({ materialFields: ['duration'], recurringCount: 2, confirmSubscriberImpact: true }))
+      .toThrow(/recurring PayPal/);
+    expect(assertPlanEditAllowed({ materialFields: ['maxProperties'], previous: { maxProperties: 1 }, next: { maxProperties: 3 }, activeSubscriberCount: 1, recurringCount: 1, confirmSubscriberImpact: true }).entitlementFields)
+      .toEqual(['maxProperties']);
+  });
+  test('pending checkout price edit allowed with confirm (saved amount honoured)', () => {
+    expect(assertPlanEditAllowed({ materialFields: ['price'], pendingCount: 1, confirmSubscriberImpact: true }).priceFields).toEqual(['price']);
   });
 });
