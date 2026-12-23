@@ -59,6 +59,7 @@ const getAllUsers = async (req, res) => {
                     _count: {
                         select: { ownedProperties: true, inquiries: true },
                     },
+                    ownedProperties: { select: { status: true, ownerPublicationPaused: true, listingPausedByPlan: true } },
                     subscriptions: {
                         where: activeWhere(),
                         take: 1,
@@ -72,11 +73,18 @@ const getAllUsers = async (req, res) => {
             prisma.user.count({ where }),
         ]);
 
-        const formattedUsers = users.map((u) => {
+        const formattedUsers = await Promise.all(users.map(async (u) => {
             const activeSub = u.subscriptions?.[0] || null;
-            const { subscriptions, ...rest } = u;
+            const { subscriptions, ownedProperties: userProps = [], ...rest } = u;
+            const counted = userProps.filter((pr) => pr.status === 'Active' && !pr.ownerPublicationPaused && !pr.listingPausedByPlan).length;
+            const pf = await require('../services/subscriptionLifecycle.service').paymentFailedState(u.id, activeSub).catch(() => ({ failed: false }));
             return {
                 ...rest,
+                activePropertyCount: counted,
+                countedPropertyCount: counted,
+                deletedPropertyCount: userProps.filter((pr) => pr.status === 'Deleted').length,
+                paymentFailed: pf.failed,
+                payment_failed: pf.failed,
                 subscription: activeSub
                     ? {
                           id: activeSub.id,
@@ -88,10 +96,13 @@ const getAllUsers = async (req, res) => {
                           startDate: activeSub.startDate,
                           endDate: activeSub.billingModel ? activeSub.endDate : null,
                           billingCancelAt: activeSub.billingCancelAt,
+                          paymentFailed: pf.failed,
+                          payment_failed: pf.failed,
+                          ...(pf.failed ? { status: 'payment_failed' } : {}),
                       }
-                    : null,
+                    : (pf.failed ? { status: 'payment_failed', paymentFailed: true, payment_failed: true } : null),
             };
-        });
+        }));
 
         res.json({
             success: true,
@@ -370,6 +381,7 @@ const getAllOwners = async (req, res) => {
                     _count: {
                         select: { ownedProperties: true },
                     },
+                    ownedProperties: { select: { status: true, ownerPublicationPaused: true, listingPausedByPlan: true } },
                     subscriptions: {
                         where: activeWhere(),
                         take: 1,
@@ -385,9 +397,14 @@ const getAllOwners = async (req, res) => {
 
         const data = owners.map((o) => {
             const activeSub = o.subscriptions?.[0] || null;
-            const { subscriptions, ...rest } = o;
+            const { subscriptions, ownedProperties: ownerProps = [], ...rest } = o;
+            const counted = ownerProps.filter((pr) => pr.status === 'Active' && !pr.ownerPublicationPaused && !pr.listingPausedByPlan).length;
             return {
                 ...rest,
+                activePropertyCount: counted,
+                countedPropertyCount: counted,
+                deletedPropertyCount: ownerProps.filter((pr) => pr.status === 'Deleted').length,
+                propertyCount: ownerProps.length,
                 role: rest.role,
                 subscription: activeSub
                     ? {
@@ -444,6 +461,8 @@ const getOwnerById = async (req, res) => {
                         location: true,
                         state: true,
                         status: true,
+                        ownerPublicationPaused: true,
+                        listingPausedByPlan: true,
                         nightlyRate: true,
                         bedrooms: true,
                         bathrooms: true,
@@ -503,6 +522,9 @@ const getOwnerById = async (req, res) => {
                     : null,
                 properties: ownedProperties,
                 propertyCount: ownedProperties.length,
+                activePropertyCount: ownedProperties.filter((pr) => pr.status === 'Active' && !pr.ownerPublicationPaused && !pr.listingPausedByPlan).length,
+                countedPropertyCount: ownedProperties.filter((pr) => pr.status === 'Active' && !pr.ownerPublicationPaused && !pr.listingPausedByPlan).length,
+                deletedPropertyCount: ownedProperties.filter((pr) => pr.status === 'Deleted').length,
                 ownedProperties,
                 subscription: activeSub
                     ? {

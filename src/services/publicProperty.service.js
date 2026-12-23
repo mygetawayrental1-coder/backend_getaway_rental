@@ -6,7 +6,7 @@ const reviewKeys=['id','propertyId','authorName','sleepRating','locationRating',
 function publicReview(row){return {...pick(row,reviewKeys),...(row?.property?{property:pick(row.property,['id','propertyId','propertyName','slug'])}:{})};}
 function publicProperty(row,customNames=[]){
  const out=pick(row,propertyKeys);
- if(!(out.displayPrice>0))out.displayPrice=out.minRate>0?out.minRate:(out.nightlyRate||0);
+ const base=out.nightlyRate>0?out.nightlyRate:(out.minRate||0); const disc=Math.min(100,Math.max(0,Number(out.discountPercent)||0)); out.displayPrice=Math.round(base*(1-disc/100)*100)/100;
  if(row.owner)out.owner=pick(row.owner,ownerKeys);
  if(row.catalogLocation)out.catalogLocation=pick(row.catalogLocation,['id','name','slug','type','parentId','image','description','lat','lng','sortOrder','isActive']);
  if(Array.isArray(row.seasonalPrices))out.seasonalPrices=row.seasonalPrices.filter(s=>s.isActive!==false).map(s=>pick(s,['id','name','startDate','endDate','nightlyRate','weekendRate','isActive']));

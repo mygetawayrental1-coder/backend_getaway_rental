@@ -145,6 +145,7 @@ const createPlan = async (req, res) => {
         });
 
         await audit.record(tx,req.user,'PLAN_CREATED',created.id,{name:created.name,maxProperties:created.maxProperties,price:created.price,entitlementWarning:planWarning(created)});return created;},{isolationLevel:'Serializable'});
+require('../utils/revalidate').triggerWebsiteRevalidation({paths:['/pricing','/'],tags:['pricing']});
         res.status(201).json({
             success: true,
             message: 'Plan created successfully.',
@@ -209,6 +210,7 @@ const updatePlan = async (req, res) => {
         },{isolationLevel:'Serializable'});
 
         const {subscriberCount,activeSubscriberCount,affectedCount,grandfatheredCount,affectedOwners,pendingCount,recurringCount,...planRow}=plan;
+        require('../utils/revalidate').triggerWebsiteRevalidation({paths:['/pricing','/'],tags:['pricing']});
         res.json({
             success: true,
             message: planRow.status==='Inactive'&&existing.status==='Active'
@@ -249,6 +251,7 @@ const deletePlan = async (req, res) => {
             await audit.record(tx,req.user,'PLAN_DEACTIVATED',id,{previousStatus:existing.status,status:'Inactive',...c,affectedCount:c.activeSubscriberCount,grandfatheredCount:c.activeSubscriberCount,grandfatherNote:'Existing subscribers keep entitlements until period end.'});
             return {plan:next,...c};
         });
+require('../utils/revalidate').triggerWebsiteRevalidation({paths:['/pricing','/'],tags:['pricing']});
         res.json({success:true,softDeleted:true,affectedCount:result.activeSubscriberCount,grandfatheredCount:result.activeSubscriberCount,message:`Plan deactivated. ${result.activeSubscriberCount} active subscriber(s) keep their entitlements until their period end; subscription and payment history is preserved.`,data:{...serializePlanForApi(result.plan,parseJsonField),subscriberCount:result.subscriberCount,activeSubscriberCount:result.activeSubscriberCount,affectedCount:result.activeSubscriberCount,grandfatheredCount:result.activeSubscriberCount}});
     } catch (error) {
         console.error('Delete plan error:', error);
