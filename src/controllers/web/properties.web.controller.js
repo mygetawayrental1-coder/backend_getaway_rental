@@ -75,7 +75,7 @@ exports.searchProperties = async (req, res) => {
             min_rating,
         } = req.query;
 
-        const pagination = getPagination(page, limit);
+        const pagination = getPagination(page, limit, { maxLimit: 1000 });
 
         const where = {
             status: 'Active',

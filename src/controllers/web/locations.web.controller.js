@@ -11,9 +11,9 @@ const { collectCityIdsForLocation } = require('../../utils/locationHierarchy');
 function buildOrder(sort) {
     switch (sort) {
         case 'price_asc':
-            return { nightlyRate: 'asc' };
+            return [{ displayPrice: 'asc' }, { nightlyRate: 'asc' }];
         case 'price_desc':
-            return { nightlyRate: 'desc' };
+            return [{ displayPrice: 'desc' }, { nightlyRate: 'desc' }];
         case 'name_asc':
             return { propertyName: 'asc' };
         case 'name_desc':
