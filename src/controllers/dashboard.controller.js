@@ -1,4 +1,5 @@
 const prisma = require('../config/database');
+const entitlement=require('../services/propertyEntitlements.service');
 const { reconcileAllNonAdminRoles } = require('../services/subscriptionAccess.service');
 
 const BOOKING_STATUSES = ['PENDING', 'CONFIRMED', 'ONGOING', 'COMPLETED', 'CANCELLED'];
@@ -60,7 +61,7 @@ async function getAdminStats() {
             },
         }),
         prisma.property.count(),
-        prisma.property.count({ where: { status: 'Active' } }),
+        prisma.property.count({ where: entitlement.publicWhere() }),
     ]);
     const [
         totalNonAdminUsers,
@@ -209,7 +210,7 @@ async function getOwnerStats(ownerId) {
 
     const batch1 = await Promise.all([
         prisma.property.count({ where: propertyWhere }),
-        prisma.property.count({ where: { ...propertyWhere, status: 'Active' } }),
+        prisma.property.count({ where: entitlement.publicWhere(propertyWhere) }),
         prisma.property.count({ where: { ...propertyWhere, status: 'Inactive' } }),
         countBookingsByStatus(bookingWhere),
         prisma.booking.aggregate({ where: completedWhere, _sum: { totalAmount: true } }),

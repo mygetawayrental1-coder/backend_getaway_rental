@@ -150,6 +150,9 @@ model Property {
   isFeatured Boolean @default(false)
   isNew      Boolean @default(true)
   sortOrder  Int     @default(0)
+  listingPriority Int @default(0)
+  listingPausedByPlan Boolean @default(false)
+  ownerPublicationPaused Boolean @default(false)
 
   // iCal calendar sync (Airbnb, VRBO, etc.)
   icalUrls String? // JSON: { airbnb: url, vrbo: url, ... }
@@ -185,6 +188,7 @@ model Property {
   seasonalPrices SeasonalPrice[]
 
   @@index([ownerId])
+  @@index([ownerId,status,listingPriority])
   @@index([status])
   @@index([rentalType])
   @@index([location])

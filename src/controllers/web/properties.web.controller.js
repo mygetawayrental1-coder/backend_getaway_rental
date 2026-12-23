@@ -1,4 +1,5 @@
 const prisma = require('../../config/database');
+const entitlement=require('../../services/propertyEntitlements.service');
 const { verifyCaptcha } = require('../captcha.controller');
 const {
     formatPropertyResponse,
@@ -27,7 +28,7 @@ async function enrichWithReviewStats(properties) {
         grouped.map((g) => [g.propertyId, { avg: g._avg.overallRating, count: g._count.id }]),
     );
 
-    return formatPropertiesResponse(properties).map((p) => {
+    return formatPropertiesResponse(await entitlement.publicRows(properties)).map((p) => {
         const r = map[p.id];
         return {
             ...p,
@@ -214,7 +215,7 @@ exports.searchProperties = async (req, res) => {
 
         const [rows, total] = await Promise.all([
             prisma.property.findMany({
-                where,
+                where:entitlement.publicWhere(where),
                 skip: pagination.skip,
                 take: pagination.take,
                 orderBy,
@@ -231,7 +232,7 @@ exports.searchProperties = async (req, res) => {
                     },
                 },
             }),
-            prisma.property.count({ where }),
+            prisma.property.count({ where:entitlement.publicWhere(where) }),
         ]);
 
         let properties = await enrichWithReviewStats(rows);
@@ -298,10 +299,7 @@ exports.searchProperties = async (req, res) => {
 exports.getFeatured = async (req, res) => {
     try {
         const rows = await prisma.property.findMany({
-            where: {
-                status: 'Active',
-                isFeatured: true,
-            },
+            where: entitlement.publicWhere({isFeatured:true},'homepageFeaturedListing'),
             take: 12,
             orderBy: { createdAt: 'desc' },
             include: {
@@ -332,7 +330,7 @@ exports.getBySlug = async (req, res) => {
         const { slug } = req.params;
 
         const property = await prisma.property.findFirst({
-            where: { slug },
+            where: entitlement.publicWhere({slug}),
             include: {
                 owner: {
                     select: {
@@ -380,7 +378,9 @@ exports.getBySlug = async (req, res) => {
             _count: { id: true },
         });
 
-        const formatted = formatPropertyResponse(property);
+        const [visible]=await entitlement.publicRows([property]);
+        if(!visible)return res.status(404).json({success:false,message:'Property not found.'});
+        const formatted = formatPropertyResponse(visible);
         res.json({
             success: true,
             data: {
@@ -400,10 +400,10 @@ exports.getBySlug = async (req, res) => {
 exports.getReviews = async (req, res) => {
     try {
         const { id } = req.params;
-        const approvedOnly = req.query.approvedOnly !== 'false';
+        const approvedOnly = true;
 
         const property = await prisma.property.findFirst({
-            where: { OR: [{ id }, { propertyId: id }] },
+            where: entitlement.publicWhere({OR:[{id},{propertyId:id}]}),
             select: { id: true },
         });
         if (!property) {
@@ -463,7 +463,7 @@ exports.createReview = async (req, res) => {
         }
 
         const property = await prisma.property.findFirst({
-            where: { OR: [{ id }, { propertyId: id }] },
+            where: entitlement.publicWhere({OR:[{id},{propertyId:id}]}),
             select: { id: true, propertyName: true, ownerId: true },
         });
         if (!property) {
@@ -532,7 +532,7 @@ exports.getPropertyBookings = async (req, res) => {
         const { id } = req.params;
 
         const property = await prisma.property.findFirst({
-            where: { OR: [{ id }, { propertyId: id }] },
+            where: entitlement.publicWhere({OR:[{id},{propertyId:id}]}),
             select: { id: true },
         });
         if (!property) {

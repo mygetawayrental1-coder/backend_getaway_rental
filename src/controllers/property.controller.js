@@ -1,4 +1,5 @@
 const prisma = require('../config/database');
+const entitlement=require('../services/propertyEntitlements.service');
 const { multerFileToPublicPath } = require('../config/storage');
 const icalService = require('../services/ical.service');
 const { verifyCaptcha } = require('./captcha.controller');
@@ -104,6 +105,7 @@ const getAvailability = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Property not found.' });
         }
 
+        if(entitlement.enabled()&&!(await prisma.property.findFirst({where:entitlement.publicWhere({id:property.id}),select:{id:true}})))return res.status(404).json({success:false,message:'Property not found.'});
         const [ownerBlocks, bookingBlocks, acceptedRequests, icalBlocks] = await Promise.all([
             prisma.propertyAvailability.findMany({
                 where: {
@@ -495,8 +497,13 @@ const createProperty = async (req, res) => {
         }
         const slug = await ensureUniquePropertySlug(prisma, requestedSlug);
 
-        const createdId = await prisma.$transaction(
-            async (tx) => {
+        const write=async (tx) => {
+                if(entitlement.enabled()&&req.user.role!=='ADMIN'){
+                    const access=await assertCanCreateListing(ownerId,tx);
+                    if(!access.allowed)throw Object.assign(new Error(access.message),{status:access.status});
+                    const check=await assertListingPayload(ownerId,{photoCount:images.length,icalUrls,personalWebsiteUrl:links.personalWebsiteUrl,virtualTourUrl:links.virtualTourUrl,socialMediaUrls:links.socialMediaUrls,cityClassified,isFeatured},tx);
+                    if(!check.allowed)throw Object.assign(new Error(check.message),{status:check.status});
+                }
                 const created = await tx.property.create({
                     data: {
                         propertyName,
@@ -566,9 +573,8 @@ const createProperty = async (req, res) => {
                 }
 
                 return created.id;
-            },
-            { maxWait: 10000, timeout: 30000 },
-        );
+        };
+        const createdId=entitlement.enabled()?await require('../services/checkoutEngine.service').locked(ownerId,write):await prisma.$transaction(write,{maxWait:10000,timeout:30000});
 
         const property = await prisma.property.findUnique({
             where: { id: createdId },
@@ -603,6 +609,7 @@ const createProperty = async (req, res) => {
             data: formatPropertyResponse(property),
         });
     } catch (error) {
+        if(error.status)return res.status(error.status).json({success:false,message:error.message});
         console.error('Create property error:', error);
         res.status(500).json({
             success: false,
@@ -648,9 +655,10 @@ const getAllProperties = async (req, res) => {
             where.status = 'Active';
         }
 
+        const filter=(!isAdmin&&req.user?.role!=='OWNER')?entitlement.publicWhere(where):where;
         const [properties, total] = await Promise.all([
             prisma.property.findMany({
-                where,
+                where:filter,
                 skip: pagination.skip,
                 take: pagination.take,
                 orderBy: { createdAt: 'desc' },
@@ -661,13 +669,13 @@ const getAllProperties = async (req, res) => {
                     ...SEASONAL_INCLUDE,
                 },
             }),
-            prisma.property.count({ where }),
+            prisma.property.count({ where:filter }),
         ]);
 
         res.json({
             success: true,
             ...formatPaginatedResponse(
-                formatPropertiesResponse(properties),
+                formatPropertiesResponse(!isAdmin&&req.user?.role!=='OWNER'?await entitlement.publicRows(properties):properties),
                 total,
                 pagination.page,
                 pagination.limit
@@ -707,6 +715,9 @@ const getPropertyById = async (req, res) => {
             });
         }
 
+        const privileged=req.user?.role==='ADMIN'||req.user?.id===property.ownerId;
+        const visible=privileged?property:(await entitlement.publicRows([property]))[0];
+        if(!visible||(!privileged&&property.status!=='Active'))return res.status(404).json({success:false,message:'Property not found.'});
         // Get booked dates for availability calendar
         const bookedDates = await prisma.booking.findMany({
             where: {
@@ -724,7 +735,7 @@ const getPropertyById = async (req, res) => {
             },
         });
 
-        const propertyData = formatPropertyResponse(property);
+        const propertyData = formatPropertyResponse(visible);
 
         res.json({
             success: true,
@@ -749,6 +760,7 @@ const getPropertyById = async (req, res) => {
 /** Owner dashboard — only the signed-in user's properties. */
 const getMyProperties = async (req, res) => {
     try {
+        if(req.user.role==='END_USER'&&!entitlement.enabled())return res.status(403).json({success:false,message:'Owner access required.'});
         const { page, limit, status, search } = req.query;
         const pagination = getPagination(page, limit);
 
@@ -909,7 +921,7 @@ const updateProperty = async (req, res) => {
         boolFields.forEach((field) => {
             if (updateData[field] === undefined) return;
             if (field === 'isFeatured' && req.user.role !== 'ADMIN') return;
-            data[field] = Boolean(updateData[field]);
+            data[field] = [true,'true',1,'1'].includes(updateData[field]);
         });
         jsonFields.forEach(field => {
             if (updateData[field] !== undefined) {
@@ -1002,7 +1014,7 @@ const updateProperty = async (req, res) => {
             data.images = stringifyJsonField(combined);
         }
 
-        if (req.user.role !== 'ADMIN') {
+        if (req.user.role !== 'ADMIN' && !entitlement.enabled()) {
             let photoCount = null;
             if (data.images) {
                 try {
@@ -1061,8 +1073,14 @@ const updateProperty = async (req, res) => {
             );
         }
 
-        await prisma.$transaction(
-            async (tx) => {
+        const write=async (tx) => {
+                if(entitlement.enabled()&&req.user.role!=='ADMIN'){
+                    const fresh=await tx.property.findUnique({where:{id:property.id}});
+                    if(!fresh||fresh.ownerId!==req.user.id)throw Object.assign(new Error('Access denied.'),{status:403});
+                    if(fresh.updatedAt.getTime()!==property.updatedAt.getTime())throw Object.assign(new Error('Listing changed. Refresh before saving.'),{status:409});
+                    const check=await assertListingPayload(req.user.id,entitlement.changedPayload(fresh,data),tx);
+                    if(!check.allowed)throw Object.assign(new Error(check.message),{status:check.status});
+                }
                 await tx.property.update({
                     where: { id: property.id },
                     data,
@@ -1070,10 +1088,9 @@ const updateProperty = async (req, res) => {
                 if (seasonalToSync !== undefined) {
                     await syncSeasonalPrices(tx, property.id, seasonalToSync);
                 }
-            },
-            // Railway proxy latency often exceeds Prisma's default 5s interactive tx timeout.
-            { maxWait: 10000, timeout: 30000 },
-        );
+        };
+        if(entitlement.enabled())await require('../services/checkoutEngine.service').locked(property.ownerId,write);
+        else await prisma.$transaction(write,{maxWait:10000,timeout:30000});
 
         const updated = await prisma.property.findUnique({
             where: { id: property.id },
@@ -1138,6 +1155,7 @@ const updateProperty = async (req, res) => {
             data: formatPropertyResponse(updated),
         });
     } catch (error) {
+        if(error.status)return res.status(error.status).json({success:false,message:error.message});
         console.error('Update property error:', error);
         res.status(500).json({
             success: false,
@@ -1170,6 +1188,11 @@ const deleteProperty = async (req, res) => {
             });
         }
 
+        if(entitlement.enabled()){
+            const obligations=await prisma.booking.count({where:{propertyId:property.id,status:{in:['CONFIRMED','ONGOING']}}});
+            if(obligations)return res.status(409).json({success:false,message:'Existing guest bookings must be completed before this listing can be deleted.'});
+            if(req.user.role!=='ADMIN')return res.status(403).json({success:false,message:'Contact support to remove a property permanently. Subscription changes do not delete your data.'});
+        }
         await prisma.property.delete({ where: { id: property.id } });
 
         res.json({
@@ -1219,14 +1242,14 @@ const getPropertiesByLocation = async (req, res) => {
         }
 
         const properties = await prisma.property.findMany({
-            where,
+            where:entitlement.publicWhere(where),
             include: {
                 owner: { select: { id: true, firstName: true, email: true } }
             },
             orderBy: { createdAt: 'desc' }
         });
 
-        res.json(formatPropertiesResponse(properties));
+        res.json(formatPropertiesResponse(await entitlement.publicRows(properties)));
     } catch (error) {
         console.error('Get properties by location error:', error);
         res.status(500).json({ success: false, message: 'Failed to search properties.' });
@@ -1240,14 +1263,7 @@ const getLocationSuggestions = async (req, res) => {
         if (!q) return res.json([]);
 
         const locations = await prisma.property.findMany({
-            where: {
-                status: 'Active',
-                OR: [
-                    { location: { contains: q } },
-                    { state: { contains: q } },
-                    { country: { contains: q } },
-                ]
-            },
+            where: entitlement.publicWhere({OR:[{location:{contains:q}},{state:{contains:q}},{country:{contains:q}}]}),
             select: {
                 location: true,
                 state: true,
@@ -1312,7 +1328,16 @@ const toggleFeatured = async (req, res) => {
     }
 };
 
+const setPublication=async(req,res)=>{
+    try {const row=await entitlement.setPublication(req.user.id,req.params.id,req.body.publish);res.json({success:true,data:formatPropertyResponse(row)});}
+    catch(e){res.status(e.status||500).json({success:false,message:e.status?e.message:'Unable to change publication.'});}
+};
+const selectListings=async(req,res)=>{
+    try {const rows=await entitlement.chooseListings(req.user.id,req.body.ids);res.json({success:true,data:formatPropertiesResponse(rows)});}
+    catch(e){res.status(e.status||500).json({success:false,message:e.status?e.message:'Unable to save listing selection.'});}
+};
 module.exports = {
+    selectListings,setPublication,
     createProperty,
     getAllProperties,
     getMyProperties,

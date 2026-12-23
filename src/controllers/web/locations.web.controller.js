@@ -1,4 +1,5 @@
 const prisma = require('../../config/database');
+const entitlement=require('../../services/propertyEntitlements.service');
 const {
     formatPropertiesResponse,
     getPagination,
@@ -24,7 +25,7 @@ function buildOrder(sort) {
 
 async function propertyLocationWhere(loc) {
     const cityIds = await collectCityIdsForLocation(loc);
-    return propertyWhereForCatalogLocation(loc, { activeOnly: true, cityIds });
+    return entitlement.publicWhere(propertyWhereForCatalogLocation(loc, { activeOnly: true, cityIds }));
 }
 
 exports.listLocations = async (req, res) => {
@@ -124,7 +125,7 @@ exports.getLocationProperties = async (req, res) => {
             prisma.property.count({ where }),
         ]);
 
-        let properties = formatPropertiesResponse(rows);
+        let properties = formatPropertiesResponse(await entitlement.publicRows(rows));
 
         if (!sort || sort === 'newest') {
             const locKey = String(location.slug || location.name || '').trim().toLowerCase();

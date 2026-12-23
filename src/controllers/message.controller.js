@@ -1,4 +1,5 @@
 const prisma = require('../config/database');
+const entitlement=require('../services/propertyEntitlements.service');
 const { getPagination, formatPaginatedResponse, stringifyJsonField, parseJsonField } = require('../utils/helpers');
 const { createTypedNotification, NOTIFICATION_TYPES } = require('../services/notification.service');
 
@@ -8,7 +9,7 @@ function normalizeEmail(email) {
 
 async function resolveProperty(propertyId) {
     return prisma.property.findFirst({
-        where: { OR: [{ id: propertyId }, { propertyId }] },
+        where: entitlement.publicWhere({OR:[{id:propertyId},{propertyId}]}),
         select: {
             id: true,
             propertyId: true,

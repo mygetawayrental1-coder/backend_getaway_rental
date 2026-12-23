@@ -138,6 +138,10 @@ const createTicket = async (req, res) => {
             });
         }
 
+        if(require('../services/propertyEntitlements.service').enabled()&&['property','payout'].includes(cat)){
+            const ent=await require('../services/propertyEntitlements.service').getEntitlements(req.user.id);
+            if(!ent?.admin&&ent?.supportType!=='TICKET')return res.status(403).json({success:false,message:'Hosting support tickets are not included in your plan. Contact support by email for account or existing booking issues.'});
+        }
         const pri = priority ? String(priority).toUpperCase() : 'MEDIUM';
         if (!PRIORITIES.includes(pri)) {
             return res.status(400).json({

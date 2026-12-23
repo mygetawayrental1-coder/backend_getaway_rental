@@ -1,4 +1,5 @@
 const prisma = require('../../config/database');
+const entitlement=require('../../services/propertyEntitlements.service');
 const { formatPropertyResponse } = require('../../utils/helpers');
 
 exports.listWishlist = async (req, res) => {
@@ -26,7 +27,7 @@ exports.listWishlist = async (req, res) => {
             orderBy: { createdAt: 'desc' },
         });
 
-        const properties = items.map((w) => formatPropertyResponse(w.property)).filter(Boolean);
+        const properties = (await entitlement.publicRows(items.map(w=>w.property).filter(Boolean))).map(formatPropertyResponse);
 
         res.json({ success: true, properties });
     } catch (error) {
@@ -41,7 +42,7 @@ exports.add = async (req, res) => {
         const { propertyId } = req.params;
 
         const property = await prisma.property.findFirst({
-            where: { OR: [{ id: propertyId }, { propertyId }] },
+            where: entitlement.publicWhere({OR:[{id:propertyId},{propertyId}]}),
         });
         if (!property) {
             return res.status(404).json({ success: false, message: 'Property not found.' });
@@ -49,10 +50,10 @@ exports.add = async (req, res) => {
 
         await prisma.wishlist.upsert({
             where: {
-                userId_propertyId: { userId, propertyId },
+                userId_propertyId: { userId, propertyId:property.id },
             },
             update: {},
-            create: { userId, propertyId },
+            create: { userId, propertyId:property.id },
         });
 
         res.json({ success: true });
@@ -84,7 +85,7 @@ exports.toggle = async (req, res) => {
         const { propertyId: paramId } = req.params;
 
         const property = await prisma.property.findFirst({
-            where: { OR: [{ id: paramId }, { propertyId: paramId }] },
+            where: entitlement.publicWhere({OR:[{id:paramId},{propertyId:paramId}]}),
         });
         if (!property) {
             return res.status(404).json({ success: false, message: 'Property not found.' });
