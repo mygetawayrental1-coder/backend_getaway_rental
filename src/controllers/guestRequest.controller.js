@@ -394,9 +394,15 @@ const createGuestRequest = async (req, res) => {
 
         // Await both emails (in parallel) before responding — fire-and-forget after res.json()
         // was dropping the guest confirmation when the request lifecycle ended early.
+        // Queued in the email outbox: persisted first, sent immediately,
+        // retried with backoff on failure — never silently lost.
         const [ownerMail, guestMail] = await Promise.allSettled([
-            sendGuestRequestNotification(property.owner.email, mailData),
-            sendGuestRequestConfirmationToGuest(guestEmail, mailData),
+            sendGuestRequestNotification(property.owner.email, mailData, {
+                dedupeKey: `guest-request:${guestRequest.id}:owner`,
+            }),
+            sendGuestRequestConfirmationToGuest(guestEmail, mailData, {
+                dedupeKey: `guest-request:${guestRequest.id}:guest`,
+            }),
         ]);
 
         if (ownerMail.status === 'rejected') {

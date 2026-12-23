@@ -56,6 +56,7 @@ app.set('trust proxy', 1);
 // Start background cron jobs
 startIcalScheduler();
 require('./services/paymentRecovery.service').startPaymentRecovery();
+require('./services/emailOutbox.service').startEmailRetryWorker();
 require('./services/subscriptionLifecycle.service').startExpiryWorker();
 require('./services/recurringBilling.service').startRecovery();
 

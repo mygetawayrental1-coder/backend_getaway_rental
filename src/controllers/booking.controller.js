@@ -4,7 +4,7 @@ const entitlement=require('../services/propertyEntitlements.service');
 const { getPagination, formatPaginatedResponse, parseJsonField } = require('../utils/helpers');
 const { verifyCaptcha } = require('./captcha.controller');
 const { createTypedNotification, NOTIFICATION_TYPES } = require('../services/notification.service');
-const { sendPaymentPendingEmail } = require('../services/email.service');
+const { sendPaymentPendingEmail, sendBookingRequestNotification, sendBookingRequestConfirmationToGuest } = require('../services/email.service');
 const icalService = require('../services/ical.service');
 const {
     utcStartOfDay,
@@ -378,6 +378,26 @@ const createBooking = async (req, res) => {
             );
         } catch (notifyErr) {
             console.error('Booking pending notification error:', notifyErr);
+        }
+
+        // Owner lead email + guest confirmation, queued in the email
+        // outbox (persisted, retried with backoff, never silently lost).
+        const bookingMail = { ...booking, propertyName: property.propertyName };
+        const [ownerMail, guestMail] = await Promise.allSettled([
+            property.owner?.email
+                ? sendBookingRequestNotification(property.owner.email, bookingMail, {
+                      dedupeKey: `booking:${booking.id}:owner`,
+                  })
+                : Promise.reject(new Error('Owner has no email on file.')),
+            sendBookingRequestConfirmationToGuest(guestEmail, bookingMail, {
+                dedupeKey: `booking:${booking.id}:guest`,
+            }),
+        ]);
+        if (ownerMail.status === 'rejected') {
+            console.error('Booking owner email queue failed:', ownerMail.reason?.message || ownerMail.reason);
+        }
+        if (guestMail.status === 'rejected') {
+            console.error('Booking guest confirmation queue failed:', guestMail.reason?.message || guestMail.reason);
         }
 
         res.status(201).json({

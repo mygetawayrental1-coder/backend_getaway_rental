@@ -86,7 +86,7 @@ async function sendViaSmtp({ to, bcc, subject, html, text }) {
   return data;
 }
 
-const sendEmail = async ({ to, bcc, subject, html, text }) => {
+const sendEmailNow = async ({ to, bcc, subject, html, text }) => {
   if (!emailConfigured) {
     throw new Error('Brevo is not configured (need BREVO_API_KEY or SMTP credentials).');
   }
@@ -110,6 +110,16 @@ const sendEmail = async ({ to, bcc, subject, html, text }) => {
     );
     throw error;
   }
+};
+
+
+// With a dedupeKey, the email is persisted to the EmailOutbox and retried
+// with backoff until sent (see emailOutbox.service). Without one, it sends now.
+const sendEmail = async (payload, opts = {}) => {
+  if (opts.dedupeKey) {
+    return require('./emailOutbox.service').queueEmail({ ...payload, dedupeKey: opts.dedupeKey });
+  }
+  return sendEmailNow(payload);
 };
 
 const sendCustomPricingOwnerConfirmation = async (ownerEmail, ownerName, planName) => {
@@ -232,7 +242,7 @@ const sendPasswordResetEmail = async (email, token) => {
   });
 };
 
-const sendInquiryNotification = async (ownerEmail, inquiry) => {
+const sendInquiryNotification = async (ownerEmail, inquiry, opts = {}) => {
   const html = `
     <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
       <h2 style="color: #10B981;">New Booking Inquiry!</h2>
@@ -256,7 +266,7 @@ const sendInquiryNotification = async (ownerEmail, inquiry) => {
     subject: `New Inquiry for ${inquiry.propertyName} - MyGatewayRental`,
     html,
     text: `New booking inquiry from ${inquiry.fullName} for ${inquiry.propertyName}`,
-  });
+  }, opts);
 };
 
 function formatRequestDate(value) {
@@ -324,7 +334,7 @@ function formatCustomFieldsHtml(request) {
     .join('\n');
 }
 
-const sendGuestRequestNotification = async (ownerEmail, request) => {
+const sendGuestRequestNotification = async (ownerEmail, request, opts = {}) => {
   const ownerPhone = request.ownerPhone || 'Not on file';
   const guestPhone = request.phone || 'Not provided';
 
@@ -363,10 +373,10 @@ const sendGuestRequestNotification = async (ownerEmail, request) => {
         ? ` | Quoted total (temporary): $${Number(request.quotedTotal).toFixed(2)}`
         : ''
     }`,
-  });
+  }, opts);
 };
 
-const sendGuestRequestConfirmationToGuest = async (guestEmail, request) => {
+const sendGuestRequestConfirmationToGuest = async (guestEmail, request, opts = {}) => {
   const html = `
     <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
       <h2 style="color: #ED8323;">Request received</h2>
@@ -397,7 +407,7 @@ const sendGuestRequestConfirmationToGuest = async (guestEmail, request) => {
         ? ` Quoted total (temporary): $${Number(request.quotedTotal).toFixed(2)}.`
         : ''
     }`,
-  });
+  }, opts);
 };
 
 function buildPaymentInstructionsBlocks(owner) {
@@ -499,7 +509,7 @@ const sendGuestRequestRejectedToGuest = async (guestEmail, request) => {
   });
 };
 
-const sendInquiryConfirmationToGuest = async (guestEmail, inquiry) => {
+const sendInquiryConfirmationToGuest = async (guestEmail, inquiry, opts = {}) => {
   const html = `
     <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
       <h2 style="color: #10B981;">Booking Inquiry Submitted!</h2>
@@ -520,7 +530,7 @@ const sendInquiryConfirmationToGuest = async (guestEmail, inquiry) => {
     subject: `Booking Inquiry Submitted: ${inquiry.propertyName}`,
     html,
     text: `Your booking inquiry for ${inquiry.propertyName} has been submitted to the host.`,
-  });
+  }, opts);
 };
 
 const sendInquiryAcceptedNotification = async (guestEmail, inquiry) => {
@@ -786,8 +796,86 @@ const sendListingStatusChangeEmail = async ({
   });
 };
 
+
+const sendBookingRequestNotification = async (ownerEmail, booking, opts = {}) => {
+  const propertyName = booking.property?.propertyName || booking.propertyName || 'your property';
+  const html = `
+    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+      <h2 style="color: #ED8323;">New booking request</h2>
+      <p>A guest submitted a booking request for your property. Details are below — you can also manage this in your owner dashboard.</p>
+      <div style="background-color: #f9fafb; padding: 16px; border-radius: 8px; margin: 16px 0;">
+        <p><strong>Property:</strong> ${escapeHtml(propertyName)}</p>
+        <p><strong>Guest name:</strong> ${escapeHtml(booking.guestName)}</p>
+        <p><strong>Guest email:</strong> ${escapeHtml(booking.guestEmail)}</p>
+        <p><strong>Guest phone:</strong> ${escapeHtml(booking.guestPhone || 'Not provided')}</p>
+        <p><strong>Check-in:</strong> ${formatRequestDate(booking.checkin)}</p>
+        <p><strong>Check-out:</strong> ${formatRequestDate(booking.checkout)}</p>
+        <p><strong>Guests:</strong> ${booking.guests || 1}</p>
+        ${booking.totalAmount != null ? `<p><strong>Estimated total:</strong> $${Number(booking.totalAmount).toFixed(2)}</p>
+        <p style="color:#6b7280;font-size:13px;"><em>This is a temporary estimate and can change after discussions with the guest.</em></p>` : ''}
+        <p><strong>Notes:</strong> ${escapeHtml(booking.notes || 'No notes')}</p>
+      </div>
+      <p>Sign in to your dashboard to confirm or decline this request.</p>
+    </div>
+  `;
+  return sendEmail({
+    to: ownerEmail,
+    subject: `New booking request — ${propertyName}`,
+    html,
+    text: `New booking request from ${booking.guestName} (${booking.guestEmail}) for ${propertyName}, ${formatRequestDate(booking.checkin)} to ${formatRequestDate(booking.checkout)}.`,
+  }, opts);
+};
+
+const sendBookingRequestConfirmationToGuest = async (guestEmail, booking, opts = {}) => {
+  const propertyName = booking.property?.propertyName || booking.propertyName || 'the property';
+  const html = `
+    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+      <h2 style="color: #ED8323;">Request received</h2>
+      <p>Hi ${escapeHtml(booking.guestName)},</p>
+      <p>Your booking request for <strong>${escapeHtml(propertyName)}</strong> was submitted successfully. The property owner will review it and contact you.</p>
+      <div style="background-color: #f9fafb; padding: 16px; border-radius: 8px; margin: 16px 0;">
+        <p><strong>Check-in:</strong> ${formatRequestDate(booking.checkin)}</p>
+        <p><strong>Check-out:</strong> ${formatRequestDate(booking.checkout)}</p>
+        <p><strong>Guests:</strong> ${booking.guests || 1}</p>
+        ${booking.totalAmount != null ? `<p><strong>Estimated total:</strong> $${Number(booking.totalAmount).toFixed(2)}</p>
+        <p style="color:#6b7280;font-size:13px;"><em>This is a temporary estimate and can change after discussions with the owner.</em></p>` : ''}
+      </div>
+      <p>Thank you for using MyGetawayRental.</p>
+    </div>
+  `;
+  return sendEmail({
+    to: guestEmail,
+    subject: `We received your request — ${propertyName}`,
+    html,
+    text: `Your booking request for ${propertyName} was submitted. The owner will contact you.`,
+  }, opts);
+};
+
+const sendGuestMessageNotification = async (ownerEmail, { propertyName, senderName, senderEmail, message }, opts = {}) => {
+  const html = `
+    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+      <h2 style="color: #ED8323;">New guest message</h2>
+      <p>A guest sent you a message about <strong>${escapeHtml(propertyName || 'your property')}</strong>. You can also reply from your owner dashboard.</p>
+      <div style="background-color: #f9fafb; padding: 16px; border-radius: 8px; margin: 16px 0;">
+        <p><strong>From:</strong> ${escapeHtml(senderName || 'Guest')}${senderEmail ? ` (${escapeHtml(senderEmail)})` : ''}</p>
+        <p><strong>Message:</strong> ${escapeHtml(message)}</p>
+      </div>
+    </div>
+  `;
+  return sendEmail({
+    to: ownerEmail,
+    subject: `New guest message — ${propertyName || 'your property'}`,
+    html,
+    text: `New guest message from ${senderName || 'Guest'} about ${propertyName || 'your property'}: ${message}`,
+  }, opts);
+};
+
 module.exports = {
   sendEmail,
+  sendEmailNow,
+  sendBookingRequestNotification,
+  sendBookingRequestConfirmationToGuest,
+  sendGuestMessageNotification,
   sendVerificationEmail,
   sendPasswordResetEmail,
   sendInquiryNotification,
