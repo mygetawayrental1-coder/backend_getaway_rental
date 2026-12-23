@@ -15,7 +15,6 @@ const {
 // Import routes
 const authRoutes = require('./routes/auth.routes');
 const propertyRoutes = require('./routes/property.routes');
-const inquiryRoutes = require('./routes/inquiry.routes');
 const userRoutes = require('./routes/user.routes');
 const ownerRoutes = require('./routes/owner.routes');
 const subscriptionRoutes = require('./routes/subscription.routes');
@@ -57,6 +56,7 @@ app.set('trust proxy', 1);
 startIcalScheduler();
 require('./services/paymentRecovery.service').startPaymentRecovery();
 require('./services/emailOutbox.service').startEmailRetryWorker();
+require('./services/reviewInvite.service').startReviewInviteWorker();
 require('./services/subscriptionLifecycle.service').startExpiryWorker();
 require('./services/recurringBilling.service').startRecovery();
 
@@ -89,7 +89,6 @@ app.get('/', (req, res) => {
         endpoints: {
             auth: '/auth',
             properties: '/properties',
-            inquiries: '/inquiries',
             users: '/users',
             owners: '/owners',
             subscriptions: '/subscriptions',
@@ -121,8 +120,8 @@ app.use('/auth', authLimiter, authRoutes);
 app.post('/properties/create-property',uploadLimiter);
 app.put('/properties/:id',uploadLimiter);
 app.use('/properties', propertyRoutes);
-app.post('/inquiries/create',publicFormLimiter,guestEmailLimiter);
-app.use('/inquiries', inquiryRoutes);
+// Legacy Inquiries system removed (Problem 6): Guest Requests is the only
+// guest-contact inbox. Inquiry table/data retained, no endpoints.
 app.use('/users', userRoutes);
 app.use('/user', userRoutes); // Alias for mobile app compatibility
 app.use('/owners', ownerRoutes);
@@ -141,6 +140,9 @@ app.post('/messages/conversations',publicFormLimiter,guestEmailLimiter);
 app.use('/messages', messageRoutes);
 app.use('/support', supportRoutes);
 app.use('/coupons', couponRoutes);
+app.post('/reviews/verified',publicFormLimiter);
+app.post('/reviews/by-token',publicFormLimiter);
+app.post('/reviews/verified/validate',publicFormLimiter);
 app.use('/reviews', reviewRoutes);
 app.post('/owner-requests/custom-pricing/guest',publicFormLimiter,guestEmailLimiter);
 app.use('/owner-requests', ownerRequestRoutes);
@@ -150,7 +152,6 @@ app.use('/booking-charges', bookingChargeRoutes);
 app.use('/checkout-fields', checkoutFieldRoutes);
 
 // Web app (Next.js) — after mobile/admin routes
-app.post('/api/web/properties/:id/reviews',publicFormLimiter,guestEmailLimiter);
 app.use('/api/web/properties',webPropertiesRoutes);
 app.use('/api/web/blog', webBlogRoutes);
 app.use('/api/web/locations', webLocationsRoutes);

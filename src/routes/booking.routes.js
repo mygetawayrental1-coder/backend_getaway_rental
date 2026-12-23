@@ -3,12 +3,12 @@ const router = express.Router();
 const {requireExistingHost}=require('../services/ownerHistory.service');
 const bookingController = require('../controllers/booking.controller');
 const { authenticate, optionalAuth } = require('../middleware/auth');
-const { requireAdmin, requireRole, ROLES } = require('../middleware/roles');
+const { requireRole, ROLES } = require('../middleware/roles');
 
 router.post('/check-availability', optionalAuth, bookingController.checkAvailability);
 router.post('/create', optionalAuth, bookingController.createBooking);
 
-router.get('/admin/all', authenticate, requireAdmin, bookingController.getAdminBookings);
+// No admin bookings endpoint: dead admin Bookings screen removed (Problem 8).
 router.get('/owner/orders', authenticate, requireExistingHost({allowAdmin:true}), bookingController.getOwnerBookings);
 router.get('/my', authenticate, bookingController.getGuestBookings);
 

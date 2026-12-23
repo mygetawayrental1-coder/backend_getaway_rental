@@ -79,19 +79,19 @@ async function getAdminStats() {
         prisma.property.count({ where: { isFeatured: true } }),
         countBookingsByStatus({}),
         prisma.booking.aggregate({ where: { status: 'COMPLETED' }, _sum: { totalAmount: true } }),
-        prisma.inquiry.count(),
+        prisma.guestRequest.count(),
     ]);
-    const [inactiveProperties, pendingProperties, featuredProperties, bookingCounts, bookingRevenue, totalInquiries] = batch2;
+    const [inactiveProperties, pendingProperties, featuredProperties, bookingCounts, bookingRevenue, totalGuestRequests] = batch2;
 
     const batch3 = await Promise.all([
-        prisma.inquiry.count({ where: { status: 'PENDING' } }),
-        prisma.inquiry.count({ where: { status: 'ACCEPTED' } }),
-        prisma.inquiry.count({ where: { status: 'REJECTED' } }),
+        prisma.guestRequest.count({ where: { status: 'NEW' } }),
+        prisma.guestRequest.count({ where: { status: 'ACCEPTED' } }),
+        prisma.guestRequest.count({ where: { status: 'REJECTED' } }),
         prisma.review.count(),
         prisma.review.count({ where: { isApproved: false } }),
         prisma.review.count({ where: { isApproved: true } }),
     ]);
-    const [pendingInquiries, acceptedInquiries, rejectedInquiries, totalReviews, pendingReviews, approvedReviews] = batch3;
+    const [pendingGuestRequests, acceptedGuestRequests, rejectedGuestRequests, totalReviews, pendingReviews, approvedReviews] = batch3;
 
     const batch4 = await Promise.all([
         prisma.subscriptionPlan.count(),
@@ -159,11 +159,11 @@ async function getAdminStats() {
             cancelled: bookingCounts.cancelled,
             revenueTotal: roundMoney(bookingRevenue._sum.totalAmount),
         },
-        inquiries: {
-            total: totalInquiries,
-            pending: pendingInquiries,
-            accepted: acceptedInquiries,
-            rejected: rejectedInquiries,
+        guestRequests: {
+            total: totalGuestRequests,
+            pending: pendingGuestRequests,
+            accepted: acceptedGuestRequests,
+            rejected: rejectedGuestRequests,
         },
         reviews: {
             total: totalReviews,
@@ -199,7 +199,6 @@ async function getAdminStats() {
 async function getOwnerStats(ownerId) {
     const propertyWhere = { ownerId };
     const bookingWhere = { property: propertyWhere };
-    const inquiryWhere = { property: propertyWhere };
     const reviewWhere = { property: propertyWhere, isApproved: true };
     const pendingReviewWhere = { property: propertyWhere, isApproved: false };
 
@@ -220,11 +219,8 @@ async function getOwnerStats(ownerId) {
     const batch2 = await Promise.all([
         prisma.booking.aggregate({ where: { ...completedWhere, completedAt: { gte: thisMonth.start, lt: thisMonth.end } }, _sum: { totalAmount: true } }),
         prisma.booking.aggregate({ where: { ...completedWhere, completedAt: { gte: lastMonth.start, lt: lastMonth.end } }, _sum: { totalAmount: true } }),
-        prisma.inquiry.count({ where: inquiryWhere }),
-        prisma.inquiry.count({ where: { ...inquiryWhere, status: 'PENDING' } }),
-        prisma.inquiry.count({ where: { ...inquiryWhere, status: 'ACCEPTED' } }),
     ]);
-    const [thisMonthRevenueAgg, lastMonthRevenueAgg, totalInquiries, pendingInquiries, acceptedInquiries] = batch2;
+    const [thisMonthRevenueAgg, lastMonthRevenueAgg] = batch2;
 
     const batch3 = await Promise.all([
         prisma.guestRequest.count({ where: { property: propertyWhere } }),
@@ -259,11 +255,6 @@ async function getOwnerStats(ownerId) {
             totalRevenue: roundMoney(totalRevenueAgg._sum.totalAmount),
             thisMonthRevenue: roundMoney(thisMonthRevenueAgg._sum.totalAmount),
             lastMonthRevenue: roundMoney(lastMonthRevenueAgg._sum.totalAmount),
-        },
-        inquiries: {
-            total: totalInquiries,
-            pending: pendingInquiries,
-            accepted: acceptedInquiries,
         },
         guestRequests: {
             total: totalGuestRequests,

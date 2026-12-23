@@ -179,7 +179,7 @@ describe('Protected routes — 401 without Bearer token', () => {
         ['GET',  '/notifications'],
         ['POST', '/subscriptions'],
         ['GET','/payments/history'],['GET','/payments/checkout'],['GET','/payments/admin/events'],
-        ['GET','/bookings/owner/orders'],['GET','/bookings/admin/all'],['GET','/guest-requests/my'],
+        ['GET','/bookings/owner/orders'],['GET','/guest-requests/my'],
         ['GET','/messages/conversations'],['GET','/support/tickets'],['GET','/payouts/history'],
         ['GET','/properties/mine'],['GET','/dynamic-fields/admin'],['GET','/api/web/contact/messages'],
         ['GET','/api/web/blog/admin/all'],['GET','/api/web/page-heroes/admin/all'],['GET','/api/web/locations/admin/all'],
@@ -229,7 +229,7 @@ test('unauthenticated plan queries cannot request inactive plans',async()=>{
  const res=await request(app).get('/subscriptions/plans?status=Inactive');expect(res.status).toBe(200);expect(db.subscriptionPlan.findMany).toHaveBeenLastCalledWith(expect.objectContaining({where:{status:'Active'}}));
 });
 test('public review and form request limit cannot be evaded with an arbitrary bearer header',async()=>{
- const responses=[];for(let i=0;i<41;i++){responses.push(await request(app).post('/api/web/properties/nonexistent/reviews').set('Authorization','Bearer invalid-test-token').send({}));}
+ const responses=[];for(let i=0;i<41;i++){responses.push(await request(app).post('/reviews/verified').set('Authorization','Bearer invalid-test-token').send({}));}
  expect(responses.at(-1).status).toBe(429);
 });
 

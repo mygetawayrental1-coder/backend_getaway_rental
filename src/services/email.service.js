@@ -242,32 +242,6 @@ const sendPasswordResetEmail = async (email, token) => {
   });
 };
 
-const sendInquiryNotification = async (ownerEmail, inquiry, opts = {}) => {
-  const html = `
-    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-      <h2 style="color: #10B981;">New Booking Inquiry!</h2>
-      <p>You have received a new booking inquiry for your property.</p>
-      <div style="background-color: #f9fafb; padding: 16px; border-radius: 8px; margin: 16px 0;">
-        <p><strong>Property:</strong> ${inquiry.propertyName}</p>
-        <p><strong>Guest Name:</strong> ${inquiry.fullName}</p>
-        <p><strong>Email:</strong> ${inquiry.email}</p>
-        <p><strong>Phone:</strong> ${inquiry.phone || 'Not provided'}</p>
-        <p><strong>Check-in:</strong> ${inquiry.checkin}</p>
-        <p><strong>Check-out:</strong> ${inquiry.checkout}</p>
-        <p><strong>Guests:</strong> ${inquiry.guests}</p>
-        <p><strong>Message:</strong> ${inquiry.message || 'No message'}</p>
-      </div>
-      <p>Log in to your dashboard to respond to this inquiry.</p>
-    </div>
-  `;
-
-  return sendEmail({
-    to: ownerEmail,
-    subject: `New Inquiry for ${inquiry.propertyName} - MyGatewayRental`,
-    html,
-    text: `New booking inquiry from ${inquiry.fullName} for ${inquiry.propertyName}`,
-  }, opts);
-};
 
 function formatRequestDate(value) {
   if (!value) return 'Flexible';
@@ -509,71 +483,8 @@ const sendGuestRequestRejectedToGuest = async (guestEmail, request) => {
   });
 };
 
-const sendInquiryConfirmationToGuest = async (guestEmail, inquiry, opts = {}) => {
-  const html = `
-    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-      <h2 style="color: #10B981;">Booking Inquiry Submitted!</h2>
-      <p>Hi ${inquiry.fullName},</p>
-      <p>Your booking inquiry for <strong>${inquiry.propertyName}</strong> has been successfully submitted to the host. They will review your request and get back to you soon.</p>
-      <div style="background-color: #f9fafb; padding: 16px; border-radius: 8px; margin: 16px 0;">
-        <p><strong>Property:</strong> ${inquiry.propertyName}</p>
-        <p><strong>Check-in:</strong> ${inquiry.checkin}</p>
-        <p><strong>Check-out:</strong> ${inquiry.checkout}</p>
-        <p><strong>Guests:</strong> ${inquiry.guests}</p>
-      </div>
-      <p>Thank you for using MyGatewayRental!</p>
-    </div>
-  `;
 
-  return sendEmail({
-    to: guestEmail,
-    subject: `Booking Inquiry Submitted: ${inquiry.propertyName}`,
-    html,
-    text: `Your booking inquiry for ${inquiry.propertyName} has been submitted to the host.`,
-  }, opts);
-};
 
-const sendInquiryAcceptedNotification = async (guestEmail, inquiry) => {
-  const html = `
-    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-      <h2 style="color: #10B981;">Your Booking Inquiry was Accepted! 🎉</h2>
-      <p>Hi ${inquiry.fullName},</p>
-      <p>Great news! The host has accepted your booking inquiry for <strong>${inquiry.propertyName}</strong>.</p>
-      <div style="background-color: #f9fafb; padding: 16px; border-radius: 8px; margin: 16px 0;">
-        <p><strong>Property:</strong> ${inquiry.propertyName}</p>
-        <p><strong>Check-in:</strong> ${inquiry.checkin ? new Date(inquiry.checkin).toLocaleDateString() : ''}</p>
-        <p><strong>Check-out:</strong> ${inquiry.checkout ? new Date(inquiry.checkout).toLocaleDateString() : ''}</p>
-        <p><strong>Total Amount:</strong> $${inquiry.totalAmount}</p>
-      </div>
-      <p>Please log in to your account to complete your booking and payment.</p>
-    </div>
-  `;
-
-  return sendEmail({
-    to: guestEmail,
-    subject: `Inquiry Accepted: ${inquiry.propertyName}`,
-    html,
-    text: `Your booking inquiry for ${inquiry.propertyName} has been accepted by the host.`,
-  });
-};
-
-const sendInquiryRejectedNotification = async (guestEmail, inquiry) => {
-  const html = `
-    <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-      <h2 style="color: #EF4444;">Update on your Booking Inquiry</h2>
-      <p>Hi ${inquiry.fullName},</p>
-      <p>Unfortunately, the host is unable to accommodate your booking for <strong>${inquiry.propertyName}</strong> at this time, and your inquiry has been declined.</p>
-      <p>We encourage you to browse other amazing properties available on MyGatewayRental for your dates!</p>
-    </div>
-  `;
-
-  return sendEmail({
-    to: guestEmail,
-    subject: `Update regarding your inquiry for ${inquiry.propertyName}`,
-    html,
-    text: `Your booking inquiry for ${inquiry.propertyName} has been declined.`,
-  });
-};
 
 const sendPaymentPendingEmail = async (guestEmail, booking, owner) => {
   const { instructionsHtml, instructionsText } = buildPaymentInstructionsBlocks(owner);
@@ -878,14 +789,10 @@ module.exports = {
   sendGuestMessageNotification,
   sendVerificationEmail,
   sendPasswordResetEmail,
-  sendInquiryNotification,
   sendGuestRequestNotification,
   sendGuestRequestConfirmationToGuest,
   sendGuestRequestAcceptedToGuest,
   sendGuestRequestRejectedToGuest,
-  sendInquiryConfirmationToGuest,
-  sendInquiryAcceptedNotification,
-  sendInquiryRejectedNotification,
   sendCustomPricingOwnerConfirmation,
   sendCustomPricingAdminNotification,
   sendPaymentPendingEmail,
