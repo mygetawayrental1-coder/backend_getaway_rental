@@ -83,12 +83,24 @@ async function paymentFailedState(userId,current=null,db=prisma){
     failedTerm&&{at:failedTerm.updatedAt,source:'checkout',subscriptionId:failedTerm.id},
   ].filter(Boolean).sort((a,b)=>new Date(b.at)-new Date(a.at));
   const latest=candidates[0]||null;
-  // A later successful payment clears the failed banner.
+  // A later successful payment clears the failed banner. So does a later
+  // active term that started after the failure (e.g. an admin manually
+  // granting Annual Pro after an old checkout failed — that owner is on a
+  // healthy plan, not payment_failed). A renewal failure *during* the
+  // current paid term (failure after that term started) stays flagged.
   let cleared=false;
   if(latest){
-    const paid=await db.payment.findFirst({where:{userId,type:'subscription',status:'paid',updatedAt:{gt:latest.at}},select:{id:true}});
-    const sale=await db.recurringSale.findFirst({where:{agreement:{userId},status:'COMPLETED',paidAt:{gt:latest.at}},select:{id:true}});
-    cleared=!!(paid||sale);
+    const failedAt=new Date(latest.at);
+    const currentStart=current?.startDate?new Date(current.startDate):null;
+    if(currentStart&&currentStart>failedAt)cleared=true;
+    else{
+      const [paid,sale,laterTerm]=await Promise.all([
+        db.payment.findFirst({where:{userId,type:'subscription',status:'paid',updatedAt:{gt:latest.at}},select:{id:true}}),
+        db.recurringSale.findFirst({where:{agreement:{userId},status:'COMPLETED',paidAt:{gt:latest.at}},select:{id:true}}),
+        db.userSubscription.findFirst({where:{userId,...billing.activeWhere(),startDate:{gt:latest.at}},select:{id:true}}),
+      ]);
+      cleared=!!(paid||sale||laterTerm);
+    }
   }
   const failed=!!latest&&!cleared;
   return {failed,payment_failed:failed,status:failed?'payment_failed':null,latest:failed?latest:null,keepsAccessUntil:failed&&current?current.endDate:null,message:failed?(current?'Your last payment failed. Your current plan stays active until its paid end date; please retry payment before then.':'Your last payment failed and no plan was activated. Please try again.'):null};

@@ -1017,6 +1017,7 @@ model DynamicField {
   required    Boolean  @default(false)
   placeholder String?
   section     String   @default("details") // e.g. "capacity" | "amenities" | "rules" | "details"
+  sectionLabel String? // admin-typed section title, case preserved e.g. "Wi-Fi & TV"; null = derive from section
   isActive    Boolean  @default(true)
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
